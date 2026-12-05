@@ -618,13 +618,16 @@ function autoAdjust() {
   }
   lums.sort((a, b) => a - b);
   const key = Math.exp(sumLog / cnt);
-  let ev = clamp(Math.log2(0.16 / key), -3, 3.5);
-  const p995 = lums[Math.floor(lums.length * 0.995)] * 2 ** ev;
+  // Esposizione: porta le luci più alte (99,5° percentile) vicino al bianco senza bruciarle,
+  // così le foto chiare (opere su carta, muri bianchi) non vengono scurite.
+  const keyEv = Math.log2(0.16 / key);
+  const hiEv = Math.log2(0.8 / Math.max(1e-4, lums[Math.floor(lums.length * 0.995)]));
+  let ev = clamp(Math.min(hiEv, keyEv + 1.5), -3, 3.5);
+  let recover = false;
+  if (ev < keyEv - 0.7) { ev = keyEv - 0.7; recover = true; } // controluce: tieni la scena leggibile e recupera le luci
   const p01 = lums[Math.floor(lums.length * 0.01)] * 2 ** ev;
-  // se le luci più alte sono molto sopra il bianco, riduci l'esposizione e recupera le alte luci
-  if (p995 > 2) ev -= Math.log2(p995 / 2);
   state.adj.exposure = Math.round(ev * 20) / 20;
-  state.adj.highlights = p995 * 2 ** (state.adj.exposure - ev) > 0.9 ? -40 : 0;
+  state.adj.highlights = recover ? -50 : 0;
   state.adj.shadows = p01 < 0.004 ? 25 : 10;
   state.adj.blacks = -5;
   state.adj.contrast = 10;
