@@ -1,0 +1,781 @@
+// Camera Oscura — sviluppo RAW nel browser.
+// Pipeline: LibRaw (WASM) decodifica in RGB lineare 16 bit (sRGB primari, bilanciamento della fotocamera)
+// → guadagni (bilanciamento bianco + esposizione) → saturazione/vividezza in lineare
+// → curva tonale (gamma sRGB + contrasto, alte luci, ombre, bianchi, neri) tramite tabella → 8 bit.
+import LibRaw from './vendor/libraw/index.js';
+
+const $ = (s) => document.querySelector(s);
+const RAW_EXT = new Set('cr2 cr3 crw nef nrw arw srf sr2 raf orf rw2 pef dng srw x3f 3fr fff iiq mos mrw erf kdc dcr rwl raw'.split(' '));
+const PREVIEW_EDGE = 2048;
+const LUT_SCALE = 8192;          // indice tabella = valore lineare × 8192 (copre 0…8, cioè +3 stop oltre il bianco)
+const LUT_SIZE = 65536;
+
+// ---------- Definizione dei cursori ----------
+const sign = (v, d = 0) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFixed(d);
+const ADJ = [
+  { key: 'temp', label: 'Temperatura', group: 'wb', min: -100, max: 100, step: 1, cls: 'track-temp' },
+  { key: 'tint', label: 'Tinta', group: 'wb', min: -100, max: 100, step: 1, cls: 'track-tint' },
+  { key: 'exposure', label: 'Esposizione', group: 'light', min: -4, max: 4, step: 0.05, fmt: (v) => sign(v, 2) },
+  { key: 'contrast', label: 'Contrasto', group: 'light', min: -100, max: 100, step: 1 },
+  { key: 'highlights', label: 'Alte luci', group: 'light', min: -100, max: 100, step: 1 },
+  { key: 'shadows', label: 'Ombre', group: 'light', min: -100, max: 100, step: 1 },
+  { key: 'whites', label: 'Bianchi', group: 'light', min: -100, max: 100, step: 1 },
+  { key: 'blacks', label: 'Neri', group: 'light', min: -100, max: 100, step: 1 },
+  { key: 'vibrance', label: 'Vividezza', group: 'color', min: -100, max: 100, step: 1 },
+  { key: 'saturation', label: 'Saturazione', group: 'color', min: -100, max: 100, step: 1, cls: 'track-sat' },
+];
+const DEFAULT_ADJ = Object.fromEntries(ADJ.map((d) => [d.key, 0]));
+const defaultGeo = () => ({ rot90: 0, flip: false, angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, aspect: null });
+const clone = (o) => JSON.parse(JSON.stringify(o));
+
+// ---------- Stato ----------
+let state = { adj: { ...DEFAULT_ADJ }, geo: defaultGeo() };
+let committed = clone(state);
+let past = [], future = [];
+let photo = null;             // { name, key, full:{w,h,data}, prev:{w,h,data}, meta }
+let prevPhotoAdj = null;      // regolazioni della foto aperta prima
+let showBefore = false, cropMode = false, picking = false;
+let needProcess = true, rafId = 0;
+let viewMap = null;           // mappatura fotogramma → canvas
+let drag = null;
+let previewRGBA = null;
+
+const view = $('#view');
+const vctx = view.getContext('2d');
+const proc = document.createElement('canvas');
+const pctx = proc.getContext('2d', { willReadFrequently: true });
+
+// ---------- Interfaccia: cursori ----------
+const sliderEls = {};
+function makeSlider(def, container, onInput, onCommit) {
+  const wrap = document.createElement('div');
+  wrap.className = 'slider';
+  wrap.innerHTML = `<div class="slabel" title="Doppio clic per azzerare"><span>${def.label}</span><output>0</output></div>
+    <input type="range" min="${def.min}" max="${def.max}" step="${def.step}" value="0" class="${def.cls || ''}" aria-label="${def.label}">`;
+  const input = wrap.querySelector('input'), out = wrap.querySelector('output');
+  input.addEventListener('input', () => onInput(+input.value));
+  input.addEventListener('change', onCommit);
+  wrap.querySelector('.slabel').addEventListener('dblclick', () => { onInput(0); onCommit(); });
+  container.appendChild(wrap);
+  const fmt = def.fmt || ((v) => sign(v));
+  return { wrap, input, set(v) { input.value = v; out.textContent = fmt(v); wrap.classList.toggle('changed', v !== 0); } };
+}
+for (const def of ADJ) {
+  sliderEls[def.key] = makeSlider(def, $('#grp-' + def.group),
+    (v) => { state.adj[def.key] = v; sliderEls[def.key].set(v); invalidate(true); },
+    commit);
+}
+const angleSlider = makeSlider({ label: 'Angolo', min: -45, max: 45, step: 0.1, fmt: (v) => sign(v, 1) + '°' }, $('#grp-geo'),
+  (v) => { state.geo.angle = v; angleSlider.set(v); invalidate(false); }, commit);
+
+function syncUI() {
+  for (const def of ADJ) sliderEls[def.key].set(state.adj[def.key]);
+  angleSlider.set(state.geo.angle);
+  const a = state.geo.aspect;
+  document.querySelectorAll('[data-aspect]').forEach((b) => {
+    const v = b.dataset.aspect;
+    b.classList.toggle('active', a === null ? v === 'free' : v !== 'free' && v !== 'orig' && (Math.abs(+v - a) < 1e-3 || Math.abs(1 / +v - a) < 1e-3));
+  });
+  $('#btnUndo').disabled = !photo || !past.length;
+  $('#btnRedo').disabled = !photo || !future.length;
+  $('#btnFlip').setAttribute('aria-pressed', state.geo.flip);
+  const anyAdj = ADJ.some((d) => state.adj[d.key] !== 0);
+  $('#btnResetAdj').disabled = !photo || !anyAdj;
+}
+
+// ---------- Cronologia ----------
+function commit() {
+  if (JSON.stringify(state) === JSON.stringify(committed)) return;
+  past.push(committed);
+  if (past.length > 200) past.shift();
+  future = [];
+  committed = clone(state);
+  saveEdits();
+  syncUI();
+}
+function undo() {
+  if (!past.length) return;
+  future.push(clone(state));
+  state = past.pop(); committed = clone(state);
+  saveEdits(); syncUI(); invalidate(true);
+}
+function redo() {
+  if (!future.length) return;
+  past.push(clone(state));
+  state = future.pop(); committed = clone(state);
+  saveEdits(); syncUI(); invalidate(true);
+}
+function saveEdits() {
+  if (!photo) return;
+  try { localStorage.setItem('co:' + photo.key, JSON.stringify(state)); } catch {}
+}
+function loadEdits(key) {
+  try { const s = JSON.parse(localStorage.getItem('co:' + key)); if (s && s.adj && s.geo) return s; } catch {}
+  return null;
+}
+
+// ---------- Messaggi ----------
+function busy(text) { $('#busy').hidden = !text; if (text) $('#busyText').textContent = text; }
+let toastT = 0;
+function toast(msg, ms = 3200) {
+  const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => (t.hidden = true), ms);
+}
+const nextFrame = () => new Promise((r) => requestAnimationFrame(() => setTimeout(r, 0)));
+
+// ---------- Apertura file ----------
+async function openFile(file) {
+  if (!file) return;
+  const ext = (file.name.split('.').pop() || '').toLowerCase();
+  busy('Apro “' + file.name + '”…');
+  await nextFrame();
+  try {
+    let decoded;
+    if (RAW_EXT.has(ext) || !file.type.startsWith('image/')) decoded = await decodeRaw(file);
+    else decoded = await decodeStandard(file);
+    busy('Preparo l’anteprima…');
+    await nextFrame();
+    if (photo) prevPhotoAdj = clone(state.adj);
+    photo = {
+      name: file.name,
+      key: file.name + ':' + file.size,
+      full: decoded,
+      prev: makePreview(decoded, PREVIEW_EDGE),
+      meta: decoded.meta || {},
+    };
+    proc.width = photo.prev.w; proc.height = photo.prev.h;
+    previewRGBA = pctx.createImageData(proc.width, proc.height);
+    const saved = loadEdits(photo.key);
+    state = saved || { adj: { ...DEFAULT_ADJ }, geo: defaultGeo() };
+    committed = clone(state); past = []; future = [];
+    showBefore = false; setCropMode(false); setPicking(false);
+    $('#empty').hidden = true;
+    for (const id of ['#btnBefore', '#btnExport', '#btnAuto', '#btnPicker']) $(id).disabled = false;
+    $('#btnPrev').hidden = !prevPhotoAdj;
+    showInfo();
+    syncUI();
+    invalidate(true);
+    if (saved) toast('Ho ripreso le modifiche che avevi già fatto su questa foto.');
+  } catch (err) {
+    console.error(err);
+    toast('Non riesco ad aprire questo file: ' + (err && err.message ? err.message : err), 6000);
+  } finally {
+    busy(null);
+  }
+}
+
+async function decodeRaw(file) {
+  const buf = new Uint8Array(await file.arrayBuffer());
+  if (!window.crossOriginIsolated) {
+    throw new Error('il browser non ha attivato il motore RAW. Ricarica la pagina e riprova.');
+  }
+  const raw = new LibRaw();
+  try {
+    await raw.open(buf, {
+      outputBps: 16, outputColor: 1, useCameraWb: true, useCameraMatrix: 1,
+      noAutoBright: true, gamm: [1, 1], userQual: 3, highlight: 0,
+    });
+    let meta = {};
+    try { meta = (await raw.metadata(false)) || {}; } catch {}
+    const im = await raw.imageData();
+    if (!im || !im.data) throw new Error('decodifica non riuscita (formato non supportato?)');
+    let data = im.data;
+    const n = im.width * im.height * 3;
+    if (!(data instanceof Uint16Array)) {
+      if (im.bits === 16) {
+        const bytes = data instanceof Uint8Array ? data : new Uint8Array(data.buffer || data);
+        data = bytes.byteOffset % 2 === 0 ? new Uint16Array(bytes.buffer, bytes.byteOffset, n) : new Uint16Array(bytes.slice(0, n * 2).buffer);
+      } else {
+        const u = new Uint16Array(n);
+        for (let i = 0; i < n; i++) u[i] = data[i] * 257;
+        data = u;
+      }
+    }
+    if (im.colors !== 3) throw new Error('immagine con ' + im.colors + ' canali non supportata');
+    return { w: im.width, h: im.height, data, meta };
+  } finally {
+    raw.dispose();
+  }
+}
+
+async function decodeStandard(file) {
+  const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  const c = document.createElement('canvas');
+  c.width = bmp.width; c.height = bmp.height;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  x.drawImage(bmp, 0, 0);
+  bmp.close && bmp.close();
+  const src = x.getImageData(0, 0, c.width, c.height).data;
+  c.width = c.height = 0;
+  const lin = new Uint16Array(256);
+  for (let i = 0; i < 256; i++) {
+    const v = i / 255;
+    lin[i] = Math.round(65535 * (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4)));
+  }
+  const n = bmp.width * bmp.height;
+  const data = new Uint16Array(n * 3);
+  for (let i = 0, j = 0, k = 0; i < n; i++, j += 3, k += 4) {
+    data[j] = lin[src[k]]; data[j + 1] = lin[src[k + 1]]; data[j + 2] = lin[src[k + 2]];
+  }
+  return { w: bmp.width, h: bmp.height, data, meta: {} };
+}
+
+function makePreview(full, maxEdge) {
+  const { w, h, data } = full;
+  const s = Math.max(1, Math.max(w, h) / maxEdge);
+  const pw = Math.max(1, Math.round(w / s)), ph = Math.max(1, Math.round(h / s));
+  const out = new Float32Array(pw * ph * 3);
+  const inv = 1 / 65535;
+  const xs = new Int32Array(pw + 1);
+  for (let x = 0; x <= pw; x++) xs[x] = Math.min(w, Math.floor(x * w / pw));
+  for (let y = 0; y < ph; y++) {
+    const y0 = Math.floor(y * h / ph), y1 = Math.max(y0 + 1, Math.floor((y + 1) * h / ph));
+    for (let x = 0; x < pw; x++) {
+      const x0 = xs[x], x1 = Math.max(x0 + 1, xs[x + 1]);
+      let r = 0, g = 0, b = 0;
+      for (let yy = y0; yy < y1; yy++) {
+        let j = (yy * w + x0) * 3;
+        for (let xx = x0; xx < x1; xx++, j += 3) { r += data[j]; g += data[j + 1]; b += data[j + 2]; }
+      }
+      const k = inv / ((y1 - y0) * (x1 - x0)), o = (y * pw + x) * 3;
+      out[o] = r * k; out[o + 1] = g * k; out[o + 2] = b * k;
+    }
+  }
+  return { w: pw, h: ph, data: out };
+}
+
+function showInfo() {
+  const m = photo.meta || {};
+  const parts = [photo.name];
+  const cam = [m.camera_make || m.make, m.camera_model || m.model].filter(Boolean).join(' ').trim();
+  if (cam) parts.push(cam);
+  if (m.iso_speed) parts.push('ISO ' + Math.round(m.iso_speed));
+  if (m.shutter) parts.push(m.shutter >= 1 ? m.shutter.toFixed(1).replace(/\.0$/, '') + '″' : '1/' + Math.round(1 / m.shutter));
+  if (m.aperture) parts.push('f/' + (+m.aperture).toFixed(1).replace(/\.0$/, ''));
+  if (m.focal_len) parts.push(Math.round(m.focal_len) + ' mm');
+  parts.push(photo.full.w + '×' + photo.full.h);
+  $('#info').textContent = parts.join(' · ');
+  $('#info').title = $('#info').textContent;
+}
+
+// ---------- Elaborazione colore ----------
+const K_TEMP = 1.2 / 100, K_TINT = 0.8 / 100;
+function gainsFor(adj) {
+  const r = 2 ** (K_TEMP * adj.temp), b = 2 ** (-K_TEMP * adj.temp), g = 2 ** (-K_TINT * adj.tint);
+  const e = 2 ** adj.exposure / (0.2126 * r + 0.7152 * g + 0.0722 * b);
+  return [r * e, g * e, b * e];
+}
+
+function monotoneSpline(xs, ys) {
+  const n = xs.length, d = [], m = new Array(n);
+  for (let i = 0; i < n - 1; i++) d.push((ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]));
+  m[0] = d[0]; m[n - 1] = d[n - 2];
+  for (let i = 1; i < n - 1; i++) m[i] = d[i - 1] * d[i] <= 0 ? 0 : (d[i - 1] + d[i]) / 2;
+  for (let i = 0; i < n - 1; i++) {
+    if (d[i] === 0) { m[i] = m[i + 1] = 0; continue; }
+    const a = m[i] / d[i], b = m[i + 1] / d[i], s = a * a + b * b;
+    if (s > 9) { const t = 3 / Math.sqrt(s); m[i] = t * a * d[i]; m[i + 1] = t * b * d[i]; }
+  }
+  return (x) => {
+    let i = 0;
+    while (i < n - 2 && x > xs[i + 1]) i++;
+    const h = xs[i + 1] - xs[i], t = (x - xs[i]) / h, t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * ys[i] + (t3 - 2 * t2 + t) * h * m[i] + (-2 * t3 + 3 * t2) * ys[i + 1] + (t3 - t2) * h * m[i + 1];
+  };
+}
+
+const lutCache = new Map();
+function toneLUT(adj) {
+  const key = [adj.contrast, adj.highlights, adj.shadows, adj.whites, adj.blacks].join(',');
+  let lut = lutCache.get(key);
+  if (lut) return lut;
+  const c = adj.contrast / 100, hl = adj.highlights / 100, sh = adj.shadows / 100, w = adj.whites / 100, bl = adj.blacks / 100;
+  const bp = -bl * 0.08, wp = 1 - w * 0.2;
+  const xs = [0, 0.25, 0.5, 0.75, 1, 1.6];
+  const ys = [0, 0.25 + sh * 0.13 - c * 0.1, 0.5 + sh * 0.04 + hl * 0.04, 0.75 + hl * 0.1 + c * 0.1, 1 + Math.min(0, hl) * 0.12, 1];
+  for (let i = 1; i < ys.length; i++) ys[i] = Math.min(1, Math.max(ys[i], ys[i - 1] + (i < 5 ? 0.002 : 0)));
+  const f = monotoneSpline(xs, ys);
+  lut = new Uint8Array(LUT_SIZE);
+  for (let i = 0; i < LUT_SIZE; i++) {
+    const v = i / LUT_SCALE;
+    let p = v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
+    p = (p - bp) / (wp - bp);
+    const y = p <= 0 ? 0 : p >= 1.6 ? 1 : f(p);
+    lut[i] = y <= 0 ? 0 : y >= 1 ? 255 : Math.round(y * 255);
+  }
+  if (lutCache.size > 40) lutCache.clear();
+  lutCache.set(key, lut);
+  return lut;
+}
+
+// Elabora n pixel di `src` (RGB, a partire da offset) in `out` (RGBA 8 bit).
+function processPixels(src, offset, n, norm, adj, out) {
+  const lut = toneLUT(adj);
+  const [gr, gg, gb] = gainsFor(adj).map((x) => x * norm * LUT_SCALE);
+  const sat = adj.saturation / 100, vib = adj.vibrance / 100 * 0.8;
+  const doSat = sat !== 0 || vib !== 0;
+  const MAX = LUT_SIZE - 1;
+  for (let i = 0, j = offset, k = 0; i < n; i++, j += 3, k += 4) {
+    let r = src[j] * gr, g = src[j + 1] * gg, b = src[j + 2] * gb;
+    if (doSat) {
+      const L = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+      const mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
+      const mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
+      const s = mx > 0 ? (mx - mn) / mx : 0;
+      const f = 1 + sat + vib * (1 - s) * (1 - s);
+      r = L + (r - L) * f; g = L + (g - L) * f; b = L + (b - L) * f;
+      if (r < 0) r = 0; if (g < 0) g = 0; if (b < 0) b = 0;
+    }
+    out[k] = lut[r < MAX ? r | 0 : MAX];
+    out[k + 1] = lut[g < MAX ? g | 0 : MAX];
+    out[k + 2] = lut[b < MAX ? b | 0 : MAX];
+    out[k + 3] = 255;
+  }
+}
+
+// ---------- Geometria ----------
+const frameDims = (iw, ih, geo) => (geo.rot90 % 2 ? [ih, iw] : [iw, ih]);
+function coverScale(W, H, deg) {
+  const a = Math.abs(deg * Math.PI / 180), c = Math.cos(a), s = Math.sin(a);
+  return Math.max((W * c + H * s) / W, (W * s + H * c) / H);
+}
+// Matrice: coordinate immagine (origine al centro) → coordinate fotogramma.
+function frameMatrix(iw, ih, geo) {
+  const [W, H] = frameDims(iw, ih, geo);
+  const s = coverScale(W, H, geo.angle);
+  let m = new DOMMatrix().translate(W / 2, H / 2).rotate(geo.angle).scale(s, s);
+  if (geo.flip) m = m.scale(-1, 1);
+  return m.rotate(geo.rot90 * 90);
+}
+function drawFrame(ctx, srcCanvas, iw, ih, geo) {
+  const m = frameMatrix(iw, ih, geo);
+  ctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(srcCanvas, -iw / 2, -ih / 2, iw, ih);
+}
+
+// ---------- Disegno ----------
+function invalidate(colors) {
+  if (colors) needProcess = true;
+  if (!rafId) rafId = requestAnimationFrame(render);
+}
+function render() {
+  rafId = 0;
+  if (photo && needProcess) {
+    const p = photo.prev;
+    processPixels(p.data, 0, p.w * p.h, 1, showBefore ? DEFAULT_ADJ : state.adj, previewRGBA.data);
+    pctx.putImageData(previewRGBA, 0, 0);
+    drawHistogram(previewRGBA.data);
+    needProcess = false;
+  }
+  draw();
+}
+
+function draw() {
+  const dpr = window.devicePixelRatio || 1;
+  const rect = view.getBoundingClientRect();
+  const cw = Math.round(rect.width * dpr), ch = Math.round(rect.height * dpr);
+  if (view.width !== cw || view.height !== ch) { view.width = cw; view.height = ch; }
+  vctx.setTransform(1, 0, 0, 1, 0, 0);
+  vctx.clearRect(0, 0, cw, ch);
+  if (!photo) return;
+  const [W, H] = frameDims(proc.width, proc.height, state.geo);
+  const region = cropMode ? { x: 0, y: 0, w: 1, h: 1 } : state.geo.crop;
+  const pad = (cropMode ? 36 : 18) * dpr;
+  const rw = region.w * W, rh = region.h * H;
+  const k = Math.max(0.01, Math.min((cw - 2 * pad) / rw, (ch - 2 * pad) / rh));
+  const ox = (cw - rw * k) / 2 - region.x * W * k, oy = (ch - rh * k) / 2 - region.y * H * k;
+  viewMap = { k, ox, oy, W, H, dpr };
+
+  vctx.save();
+  vctx.translate(ox, oy); vctx.scale(k, k);
+  vctx.beginPath();
+  vctx.rect(region.x * W, region.y * H, rw, rh);
+  vctx.clip();
+  drawFrame(vctx, proc, proc.width, proc.height, state.geo);
+  vctx.restore();
+  if (cropMode) drawCropOverlay();
+}
+
+function cropRectPx() {
+  const { k, ox, oy, W, H } = viewMap, c = state.geo.crop;
+  return { x: ox + c.x * W * k, y: oy + c.y * H * k, w: c.w * W * k, h: c.h * H * k };
+}
+function drawCropOverlay() {
+  const { k, ox, oy, W, H, dpr } = viewMap;
+  const r = cropRectPx();
+  const ctx = vctx;
+  ctx.save();
+  ctx.fillStyle = 'rgba(20,20,20,0.62)';
+  ctx.beginPath();
+  ctx.rect(ox, oy, W * k, H * k);
+  ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.fill('evenodd');
+  // griglia
+  const n = angleSlider.dragging ? 9 : 3;
+  ctx.strokeStyle = 'rgba(255,255,255,0.35)';
+  ctx.lineWidth = 1 * dpr;
+  ctx.beginPath();
+  for (let i = 1; i < n; i++) {
+    const x = Math.round(r.x + r.w * i / n) + 0.5, y = Math.round(r.y + r.h * i / n) + 0.5;
+    ctx.moveTo(x, r.y); ctx.lineTo(x, r.y + r.h);
+    ctx.moveTo(r.x, y); ctx.lineTo(r.x + r.w, y);
+  }
+  ctx.stroke();
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 1.5 * dpr;
+  ctx.strokeRect(r.x, r.y, r.w, r.h);
+  // maniglie
+  const L = Math.min(26 * dpr, r.w / 3, r.h / 3), T = 4 * dpr;
+  ctx.fillStyle = '#fff';
+  const corners = [[r.x, r.y, 1, 1], [r.x + r.w, r.y, -1, 1], [r.x, r.y + r.h, 1, -1], [r.x + r.w, r.y + r.h, -1, -1]];
+  for (const [x, y, sx, sy] of corners) {
+    ctx.fillRect(sx > 0 ? x - T : x - L, sy > 0 ? y - T : y, L + T, T);
+    ctx.fillRect(sx > 0 ? x - T : x, sy > 0 ? y - T : y - L, T, L + T);
+  }
+  const mid = [[r.x + r.w / 2, r.y, 'h'], [r.x + r.w / 2, r.y + r.h, 'h'], [r.x, r.y + r.h / 2, 'v'], [r.x + r.w, r.y + r.h / 2, 'v']];
+  for (const [x, y, o] of mid) {
+    if (o === 'h') ctx.fillRect(x - L / 2, y - T / 2, L, T);
+    else ctx.fillRect(x - T / 2, y - L / 2, T, L);
+  }
+  ctx.restore();
+}
+
+// ---------- Istogramma ----------
+const hctx = $('#histo').getContext('2d');
+function drawHistogram(px) {
+  const bins = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
+  const n = px.length;
+  const step = n > 4e6 * 4 ? 8 : 4;
+  for (let i = 0; i < n; i += step) { bins[0][px[i]]++; bins[1][px[i + 1]]++; bins[2][px[i + 2]]++; }
+  const total = n / step;
+  const lo = (bins[0][0] + bins[1][0] + bins[2][0]) / (3 * total), hi = (bins[0][255] + bins[1][255] + bins[2][255]) / (3 * total);
+  $('#clipLo').classList.toggle('on', lo > 0.004);
+  $('#clipHi').classList.toggle('on', hi > 0.002);
+  const c = $('#histo'), W = c.width, H = c.height;
+  hctx.clearRect(0, 0, W, H);
+  let max = 1;
+  for (const b of bins) for (let i = 1; i < 255; i++) max = Math.max(max, b[i]);
+  const cols = ['rgba(255,80,70,0.75)', 'rgba(90,210,100,0.75)', 'rgba(80,140,255,0.75)'];
+  hctx.globalCompositeOperation = 'lighter';
+  bins.forEach((b, ci) => {
+    hctx.fillStyle = cols[ci];
+    hctx.beginPath(); hctx.moveTo(0, H);
+    for (let i = 0; i < 256; i++) hctx.lineTo(i / 255 * W, H - Math.min(1, Math.sqrt(b[i] / max)) * (H - 6));
+    hctx.lineTo(W, H); hctx.closePath(); hctx.fill();
+  });
+  hctx.globalCompositeOperation = 'source-over';
+}
+
+// ---------- Ritaglio: interazione ----------
+function setCropMode(on) {
+  cropMode = on;
+  document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', (t.dataset.tab === 'crop') === on));
+  $('#tab-adjust').hidden = on; $('#tab-crop').hidden = !on;
+  if (on) setPicking(false);
+  invalidate(false);
+}
+function eventPoint(e) {
+  const r = view.getBoundingClientRect(), dpr = window.devicePixelRatio || 1;
+  return { x: (e.clientX - r.left) * dpr, y: (e.clientY - r.top) * dpr };
+}
+function hitTest(p, coarse) {
+  if (!viewMap) return null;
+  const r = cropRectPx(), tol = (coarse ? 30 : 18) * viewMap.dpr;
+  const nearL = Math.abs(p.x - r.x) < tol, nearR = Math.abs(p.x - (r.x + r.w)) < tol;
+  const nearT = Math.abs(p.y - r.y) < tol, nearB = Math.abs(p.y - (r.y + r.h)) < tol;
+  const inX = p.x > r.x - tol && p.x < r.x + r.w + tol, inY = p.y > r.y - tol && p.y < r.y + r.h + tol;
+  if (!inX || !inY) return null;
+  let v = nearT ? 'n' : nearB ? 's' : '', h = nearL ? 'w' : nearR ? 'e' : '';
+  if (v || h) return v + h;
+  if (p.x > r.x && p.x < r.x + r.w && p.y > r.y && p.y < r.y + r.h) return 'move';
+  return null;
+}
+const CURSORS = { n: 'ns-resize', s: 'ns-resize', e: 'ew-resize', w: 'ew-resize', nw: 'nwse-resize', se: 'nwse-resize', ne: 'nesw-resize', sw: 'nesw-resize', move: 'move' };
+const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+
+function applyDrag(p) {
+  const { k, W, H } = viewMap;
+  const dx = (p.x - drag.start.x) / (W * k), dy = (p.y - drag.start.y) / (H * k);
+  const c0 = drag.crop, hit = drag.hit, MIN = 0.03;
+  if (hit === 'move') {
+    state.geo.crop = { ...c0, x: clamp(c0.x + dx, 0, 1 - c0.w), y: clamp(c0.y + dy, 0, 1 - c0.h) };
+    return;
+  }
+  let l = c0.x, t = c0.y, r = c0.x + c0.w, b = c0.y + c0.h;
+  if (hit.includes('w')) l = clamp(l + dx, 0, r - MIN);
+  if (hit.includes('e')) r = clamp(r + dx, l + MIN, 1);
+  if (hit.includes('n')) t = clamp(t + dy, 0, b - MIN);
+  if (hit.includes('s')) b = clamp(b + dy, t + MIN, 1);
+  const A = state.geo.aspect;
+  if (A) {
+    const a = A * H / W; // rapporto larghezza/altezza in coordinate normalizzate
+    if (hit.length === 2) {
+      const ax = hit.includes('w') ? c0.x + c0.w : c0.x, ay = hit.includes('n') ? c0.y + c0.h : c0.y;
+      let w = r - l, h = b - t;
+      if (w / h > a) w = h * a; else h = w / a;
+      const maxW = hit.includes('w') ? ax : 1 - ax, maxH = hit.includes('n') ? ay : 1 - ay;
+      if (w > maxW) { w = maxW; h = w / a; }
+      if (h > maxH) { h = maxH; w = h * a; }
+      l = hit.includes('w') ? ax - w : ax; r = l + w;
+      t = hit.includes('n') ? ay - h : ay; b = t + h;
+    } else if (hit === 'e' || hit === 'w') {
+      let w = r - l, h = w / a;
+      const cy = c0.y + c0.h / 2, maxH = 2 * Math.min(cy, 1 - cy);
+      if (h > maxH) { h = maxH; w = h * a; if (hit === 'w') l = r - w; else r = l + w; }
+      t = cy - h / 2; b = cy + h / 2;
+    } else {
+      let h = b - t, w = h * a;
+      const cx = c0.x + c0.w / 2, maxW = 2 * Math.min(cx, 1 - cx);
+      if (w > maxW) { w = maxW; h = w / a; if (hit === 'n') t = b - h; else b = t + h; }
+      l = cx - w / 2; r = cx + w / 2;
+    }
+  }
+  state.geo.crop = { x: l, y: t, w: r - l, h: b - t };
+}
+
+function fitAspect(A) {
+  state.geo.aspect = A;
+  if (!A) return;
+  const [W, H] = frameDims(proc.width, proc.height, state.geo);
+  const a = A * H / W;
+  let w = 1, h = 1 / a;
+  if (h > 1) { h = 1; w = a; }
+  state.geo.crop = { x: (1 - w) / 2, y: (1 - h) / 2, w, h };
+}
+
+view.addEventListener('pointerdown', (e) => {
+  if (!photo) return;
+  const p = eventPoint(e);
+  if (picking) { pickWhite(p); return; }
+  if (!cropMode) return;
+  const hit = hitTest(p, e.pointerType !== 'mouse');
+  if (!hit) return;
+  drag = { hit, start: p, crop: { ...state.geo.crop } };
+  view.setPointerCapture(e.pointerId);
+  e.preventDefault();
+});
+view.addEventListener('pointermove', (e) => {
+  if (!photo || !cropMode) return;
+  const p = eventPoint(e);
+  if (drag) { applyDrag(p); invalidate(false); return; }
+  const hit = hitTest(p, e.pointerType !== 'mouse');
+  view.style.cursor = hit ? CURSORS[hit] : 'default';
+});
+const endDrag = () => { if (drag) { drag = null; commit(); invalidate(false); } };
+view.addEventListener('pointerup', endDrag);
+view.addEventListener('pointercancel', endDrag);
+
+// ---------- Contagocce per il bilanciamento del bianco ----------
+function setPicking(on) {
+  picking = on;
+  $('#stage').classList.toggle('picking', on);
+  $('#pickHint').hidden = !on;
+  $('#btnPicker').setAttribute('aria-pressed', on);
+  if (!on) view.style.cursor = '';
+}
+function pickWhite(p) {
+  const { k, ox, oy } = viewMap;
+  const fx = (p.x - ox) / k, fy = (p.y - oy) / k;
+  const m = frameMatrix(proc.width, proc.height, state.geo).inverse();
+  const ip = m.transformPoint(new DOMPoint(fx, fy));
+  const pw = photo.prev.w, ph = photo.prev.h;
+  const ix = Math.round(ip.x + pw / 2), iy = Math.round(ip.y + ph / 2);
+  if (ix < 0 || iy < 0 || ix >= pw || iy >= ph) return;
+  let r = 0, g = 0, b = 0, n = 0, clipped = false;
+  const d = photo.prev.data;
+  for (let y = Math.max(0, iy - 3); y <= Math.min(ph - 1, iy + 3); y++)
+    for (let x = Math.max(0, ix - 3); x <= Math.min(pw - 1, ix + 3); x++) {
+      const o = (y * pw + x) * 3;
+      r += d[o]; g += d[o + 1]; b += d[o + 2]; n++;
+      if (d[o] > 0.97 || d[o + 1] > 0.97 || d[o + 2] > 0.97) clipped = true;
+    }
+  r /= n; g /= n; b /= n;
+  if (r < 1e-4 || g < 1e-4 || b < 1e-4) { toast('Punto troppo scuro: scegli una zona grigia o bianca più luminosa.'); return; }
+  const temp = Math.log2(b / r) / (2 * K_TEMP);
+  const tint = -Math.log2(Math.sqrt(r * b) / g) / K_TINT;
+  state.adj.temp = Math.round(clamp(temp, -100, 100));
+  state.adj.tint = Math.round(clamp(tint, -100, 100));
+  setPicking(false);
+  commit(); syncUI(); invalidate(true);
+  if (clipped) toast('Attenzione: il punto scelto è quasi bruciato, il risultato può essere impreciso.', 5000);
+  else if (Math.abs(temp) > 100 || Math.abs(tint) > 100) toast('Correzione molto forte: forse il punto scelto non era neutro.', 5000);
+  else toast('Colori corretti. Puoi rifinire con Temperatura e Tinta.');
+}
+
+// ---------- Automatico ----------
+function autoAdjust() {
+  const { data, w, h } = photo.prev;
+  const [gr, gg, gb] = gainsFor({ ...state.adj, exposure: 0 });
+  const n = w * h, step = Math.max(1, Math.floor(n / 300000));
+  let sumLog = 0, cnt = 0;
+  const lums = [];
+  for (let i = 0; i < n; i += step) {
+    const o = i * 3;
+    const L = 0.2126 * data[o] * gr + 0.7152 * data[o + 1] * gg + 0.0722 * data[o + 2] * gb;
+    sumLog += Math.log(L + 1e-4); cnt++; lums.push(L);
+  }
+  lums.sort((a, b) => a - b);
+  const key = Math.exp(sumLog / cnt);
+  let ev = clamp(Math.log2(0.16 / key), -3, 3.5);
+  const p995 = lums[Math.floor(lums.length * 0.995)] * 2 ** ev;
+  const p01 = lums[Math.floor(lums.length * 0.01)] * 2 ** ev;
+  // se le luci più alte sono molto sopra il bianco, riduci l'esposizione e recupera le alte luci
+  if (p995 > 2) ev -= Math.log2(p995 / 2);
+  state.adj.exposure = Math.round(ev * 20) / 20;
+  state.adj.highlights = p995 * 2 ** (state.adj.exposure - ev) > 0.9 ? -40 : 0;
+  state.adj.shadows = p01 < 0.004 ? 25 : 10;
+  state.adj.blacks = -5;
+  state.adj.contrast = 10;
+  state.adj.vibrance = 15;
+  commit(); syncUI(); invalidate(true);
+  toast('Regolazione automatica applicata: puoi rifinire a mano.');
+}
+
+// ---------- Esportazione ----------
+async function exportJPEG(maxEdge, quality) {
+  const { w, h, data } = photo.full;
+  const geo = state.geo, adj = state.adj;
+  busy('Elaboro la foto a piena risoluzione… 0%');
+  await nextFrame();
+  let full, out;
+  try {
+    full = document.createElement('canvas');
+    full.width = w; full.height = h;
+    const fctx = full.getContext('2d');
+    const rows = Math.max(1, Math.floor(1_500_000 / w));
+    for (let y = 0; y < h; y += rows) {
+      const rh = Math.min(rows, h - y);
+      const id = fctx.createImageData(w, rh);
+      processPixels(data, y * w * 3, rh * w, 1 / 65535, adj, id.data);
+      fctx.putImageData(id, 0, y);
+      $('#busyText').textContent = 'Elaboro la foto a piena risoluzione… ' + Math.round((y + rh) / h * 100) + '%';
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    const [W, H] = frameDims(w, h, geo), c = geo.crop;
+    const cw = c.w * W, ch = c.h * H;
+    const sc = maxEdge && Math.max(cw, ch) > maxEdge ? maxEdge / Math.max(cw, ch) : 1;
+    out = document.createElement('canvas');
+    out.width = Math.max(1, Math.round(cw * sc)); out.height = Math.max(1, Math.round(ch * sc));
+    const octx = out.getContext('2d');
+    octx.fillStyle = '#fff'; octx.fillRect(0, 0, out.width, out.height);
+    octx.scale(out.width / cw, out.height / ch);
+    octx.translate(-c.x * W, -c.y * H);
+    $('#busyText').textContent = 'Salvo il JPEG…';
+    await nextFrame();
+    drawFrame(octx, full, w, h, geo);
+    const blob = await new Promise((r) => out.toBlob(r, 'image/jpeg', quality));
+    if (!blob) throw new Error('il browser non è riuscito a creare il file (foto troppo grande?)');
+    const base = photo.name.replace(/\.[^.]+$/, '');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = base + '_modificata.jpg';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 60_000);
+    toast('Salvata “' + a.download + '” (' + out.width + '×' + out.height + ', ' + (blob.size / 1048576).toFixed(1) + ' MB) nella cartella Download.', 6000);
+  } catch (err) {
+    console.error(err);
+    toast('Salvataggio non riuscito: ' + (err.message || err), 7000);
+  } finally {
+    if (full) full.width = full.height = 0;
+    if (out) out.width = out.height = 0;
+    busy(null);
+  }
+}
+
+// ---------- Collegamenti dell'interfaccia ----------
+$('#btnOpen').onclick = () => $('#file').click();
+$('#file').onchange = (e) => { openFile(e.target.files[0]); e.target.value = ''; };
+$('#btnUndo').onclick = undo;
+$('#btnRedo').onclick = redo;
+function setBefore(on) {
+  if (!photo) return;
+  showBefore = on;
+  $('#btnBefore').setAttribute('aria-pressed', on);
+  $('#beforeBadge').hidden = !on;
+  invalidate(true);
+}
+$('#btnBefore').onclick = () => setBefore(!showBefore);
+$('#btnAuto').onclick = autoAdjust;
+$('#btnPicker').onclick = () => { if (cropMode) setCropMode(false); setPicking(!picking); };
+$('#btnResetAdj').onclick = () => { state.adj = { ...DEFAULT_ADJ }; commit(); syncUI(); invalidate(true); };
+$('#btnPrev').onclick = () => {
+  if (!prevPhotoAdj) return;
+  state.adj = clone(prevPhotoAdj); commit(); syncUI(); invalidate(true);
+  toast('Applicate le regolazioni di colore e luce della foto precedente.');
+};
+document.querySelectorAll('.tab').forEach((t) => (t.onclick = () => setCropMode(t.dataset.tab === 'crop')));
+document.querySelectorAll('[data-aspect]').forEach((b) => (b.onclick = () => {
+  if (!photo) return;
+  const v = b.dataset.aspect;
+  let A = null;
+  if (v === 'orig') { const [W, H] = frameDims(photo.full.w, photo.full.h, state.geo); A = W / H; }
+  else if (v !== 'free') {
+    A = +v;
+    const [W, H] = frameDims(proc.width, proc.height, state.geo);
+    if (H > W) A = 1 / A; // foto verticale: proporzione verticale
+  }
+  fitAspect(A); commit(); syncUI(); invalidate(false);
+}));
+$('#btnSwapAspect').onclick = () => {
+  if (!photo) return;
+  const c = state.geo.crop, [W, H] = frameDims(proc.width, proc.height, state.geo);
+  fitAspect(state.geo.aspect ? 1 / state.geo.aspect : (c.h * H) / (c.w * W));
+  commit(); syncUI(); invalidate(false);
+};
+function rotate(d) {
+  if (!photo) return;
+  state.geo.rot90 = (state.geo.rot90 + d + 4) % 4;
+  state.geo.crop = { x: 0, y: 0, w: 1, h: 1 };
+  if (state.geo.aspect) fitAspect(1 / state.geo.aspect);
+  commit(); syncUI(); invalidate(false);
+}
+$('#btnRotL').onclick = () => rotate(-1);
+$('#btnRotR').onclick = () => rotate(1);
+$('#btnFlip').onclick = () => { if (!photo) return; state.geo.flip = !state.geo.flip; commit(); syncUI(); invalidate(false); };
+$('#btnCropReset').onclick = () => { if (!photo) return; state.geo = defaultGeo(); commit(); syncUI(); invalidate(false); };
+$('#btnCropDone').onclick = () => setCropMode(false);
+angleSlider.input.addEventListener('pointerdown', () => { angleSlider.dragging = true; invalidate(false); });
+window.addEventListener('pointerup', () => { if (angleSlider.dragging) { angleSlider.dragging = false; invalidate(false); } });
+
+// Salvataggio
+const dlg = $('#dlgExport');
+$('#btnExport').onclick = () => {
+  if (!photo) return;
+  const [W, H] = frameDims(photo.full.w, photo.full.h, state.geo), c = state.geo.crop;
+  const cw = Math.round(c.w * W), ch = Math.round(c.h * H);
+  $('#exSizeOrig').textContent = `Originale · ${cw} × ${ch} px (massima qualità)`;
+  $('#exInfo').textContent = 'La foto originale non viene modificata: viene creato un nuovo file JPEG nella cartella Download.';
+  dlg.showModal();
+};
+$('#exQ').oninput = () => ($('#exQOut').textContent = $('#exQ').value);
+dlg.addEventListener('close', () => {
+  if (dlg.returnValue === 'ok') exportJPEG(+$('#exSize').value, +$('#exQ').value / 100);
+});
+
+// Tastiera
+window.addEventListener('keydown', (e) => {
+  if (e.target.matches('input[type=text], select') || dlg.open) return;
+  const mod = e.metaKey || e.ctrlKey;
+  if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+  else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+  else if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); $('#file').click(); }
+  else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); $('#btnExport').click(); }
+  else if (e.key === '\\') setBefore(!showBefore);
+  else if (e.key === 'Escape') { if (picking) setPicking(false); else if (cropMode) setCropMode(false); }
+  else if (e.key === 'Enter' && cropMode && !e.target.matches('button')) setCropMode(false);
+});
+
+// Trascina e rilascia
+const stage = $('#stage');
+['dragenter', 'dragover'].forEach((t) => window.addEventListener(t, (e) => { e.preventDefault(); stage.classList.add('dragover'); }));
+['dragleave', 'drop'].forEach((t) => window.addEventListener(t, (e) => {
+  e.preventDefault();
+  if (t === 'dragleave' && e.relatedTarget) return;
+  stage.classList.remove('dragover');
+  if (t === 'drop' && e.dataTransfer.files.length) openFile(e.dataTransfer.files[0]);
+}));
+
+new ResizeObserver(() => invalidate(false)).observe(stage);
+syncUI();

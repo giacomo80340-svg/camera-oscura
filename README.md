@@ -1,0 +1,40 @@
+# Camera Oscura
+
+Piccola web app per sviluppare foto **RAW** (e JPEG) direttamente nel browser:
+bilanciamento del bianco, luce, colore, ritaglio e raddrizzamento, salvataggio in JPEG.
+
+Le foto non vengono mai caricate su internet: tutto avviene sul computer di chi la usa.
+
+## Come si usa
+
+1. **Apri foto** (o trascina il file nella finestra). Funziona con i RAW di quasi tutte le fotocamere
+   (Canon CR2/CR3, Nikon NEF, Sony ARW, Fuji RAF, Olympus ORF, Panasonic RW2, Pentax PEF, DNG…) e con i JPEG.
+2. **Contagocce bianco**: clic su un punto che nella realtà è bianco o grigio neutro → i colori si correggono.
+   Poi si rifinisce con *Temperatura* e *Tinta*.
+3. **Luce**: Esposizione, Contrasto, Alte luci, Ombre, Bianchi, Neri. I triangolini sull'istogramma
+   si accendono quando ci sono ombre chiuse (blu) o luci bruciate (rosso).
+4. **Ritaglia e raddrizza**: proporzioni fisse o libere, angolo, rotazione di 90°, rifletti.
+5. **Salva JPEG**: crea un nuovo file nella cartella Download (l'originale non viene toccato).
+
+Scorciatoie: `Ctrl/⌘+Z` annulla, `Ctrl/⌘+Maiusc+Z` ripeti, `\` confronta con l'originale, `Esc` esce dal contagocce/ritaglio.
+Le modifiche di ogni foto vengono ricordate dal browser: riaprendo lo stesso file si riparte da dove si era rimasti.
+
+## Dettagli tecnici
+
+- Decodifica RAW: [LibRaw](https://www.libraw.org/) compilato in WebAssembly ([libraw-wasm](https://github.com/ybouane/LibRaw-Wasm) 1.6.0, in `vendor/libraw`).
+- LibRaw usa i thread di WebAssembly, che richiedono una pagina "cross-origin isolated".
+  GitHub Pages non permette di impostare gli header necessari, quindi `coi-serviceworker.js`
+  ([coi-serviceworker](https://github.com/gzuidhof/coi-serviceworker), MIT) li aggiunge tramite un service worker:
+  al primissimo avvio la pagina si ricarica da sola una volta.
+- Elaborazione in RGB lineare a 16 bit; anteprima a 2048 px, salvataggio a piena risoluzione.
+- Nessuna dipendenza da installare, nessun passaggio di build: sono file statici.
+
+## Provarla in locale
+
+Serve un piccolo server (non funziona aprendo `index.html` con doppio clic):
+
+```bash
+python3 -m http.server 8000
+```
+
+poi aprire <http://localhost:8000>.

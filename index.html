@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Camera Oscura</title>
+<meta name="description" content="Sviluppo di foto RAW nel browser: colori, luce e ritaglio.">
+<meta name="theme-color" content="#1b1b1c">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23222'/%3E%3Ccircle cx='16' cy='16' r='8' fill='none' stroke='%23e8c27a' stroke-width='3'/%3E%3Ccircle cx='16' cy='16' r='3' fill='%23e8c27a'/%3E%3C/svg%3E">
+<!-- Abilita i thread di WebAssembly anche su GitHub Pages (necessario per LibRaw) -->
+<script src="coi-serviceworker.js"></script>
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header class="bar">
+  <div class="brand"><span class="logo"></span>Camera Oscura</div>
+  <button id="btnOpen" class="primary">Apri foto</button>
+  <input type="file" id="file" hidden
+    accept="image/*,.cr2,.cr3,.crw,.nef,.nrw,.arw,.srf,.sr2,.raf,.orf,.rw2,.pef,.dng,.srw,.x3f,.3fr,.fff,.iiq,.mos,.mrw,.erf,.kdc,.dcr,.rwl">
+  <div class="group">
+    <button id="btnUndo" title="Annulla (Ctrl/⌘ + Z)" disabled>↶ Annulla</button>
+    <button id="btnRedo" title="Ripeti (Ctrl/⌘ + Maiusc + Z)" disabled>↷ Ripeti</button>
+    <button id="btnBefore" title="Confronta con l'originale (tasto \)" disabled>Prima / Dopo</button>
+  </div>
+  <div class="spacer"></div>
+  <span id="info"></span>
+  <button id="btnExport" class="primary" disabled>Salva JPEG</button>
+</header>
+
+<main>
+  <section id="stage">
+    <canvas id="view"></canvas>
+    <div id="empty">
+      <div class="drop">
+        <h1>Trascina qui una foto</h1>
+        <p>oppure premi <b>Apri foto</b> in alto.<br>Vanno bene i file RAW (Canon, Nikon, Sony, Fuji, Olympus, Panasonic, Pentax, DNG…) e anche JPEG.</p>
+        <ol>
+          <li><b>Contagocce bianco</b>: clicca su qualcosa che nella realtà è bianco o grigio, e i colori si correggono da soli.</li>
+          <li><b>Luce</b>: regola Esposizione, Alte luci e Ombre guardando l'istogramma.</li>
+          <li><b>Ritaglia</b>: scegli le proporzioni, trascina gli angoli, raddrizza.</li>
+          <li><b>Salva JPEG</b>: la foto originale non viene mai toccata.</li>
+        </ol>
+        <p class="small">Le foto restano sul tuo computer: nulla viene caricato su internet.</p>
+      </div>
+    </div>
+    <div id="pickHint" hidden>Clicca su un punto <b>bianco o grigio</b> della foto · <kbd>Esc</kbd> per annullare</div>
+    <div id="beforeBadge" hidden>ORIGINALE</div>
+    <div id="busy" hidden><div class="spinner"></div><p id="busyText">Attendere…</p></div>
+    <div id="toast" hidden></div>
+  </section>
+
+  <aside id="panel">
+    <div class="histo-wrap">
+      <canvas id="histo" width="560" height="200"></canvas>
+      <span id="clipLo" class="clip lo" title="Ombre chiuse (nero puro)"></span>
+      <span id="clipHi" class="clip hi" title="Luci bruciate (bianco puro)"></span>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab active" data-tab="adjust" role="tab">Colori e luce</button>
+      <button class="tab" data-tab="crop" role="tab">Ritaglia e raddrizza</button>
+    </div>
+
+    <div id="tab-adjust" class="tabpane">
+      <div class="row-btns">
+        <button id="btnAuto" disabled>Automatico</button>
+        <button id="btnPicker" disabled><span class="dropper"></span>Contagocce bianco</button>
+      </div>
+      <button id="btnPrev" class="ghost wide" hidden>Usa le regolazioni della foto precedente</button>
+
+      <h3>Bilanciamento del bianco</h3>
+      <div id="grp-wb"></div>
+      <h3>Luce</h3>
+      <div id="grp-light"></div>
+      <h3>Colore</h3>
+      <div id="grp-color"></div>
+
+      <button id="btnResetAdj" class="ghost wide" disabled>Azzera colori e luce</button>
+      <p class="hint">Suggerimento: doppio clic sul nome di un cursore per riportarlo a zero.</p>
+    </div>
+
+    <div id="tab-crop" class="tabpane" hidden>
+      <h3>Proporzioni</h3>
+      <div class="aspects">
+        <button data-aspect="free" class="active">Libero</button>
+        <button data-aspect="orig">Originale</button>
+        <button data-aspect="1">1 : 1</button>
+        <button data-aspect="1.5">3 : 2</button>
+        <button data-aspect="1.3333333">4 : 3</button>
+        <button data-aspect="1.25">5 : 4</button>
+        <button data-aspect="1.7777778">16 : 9</button>
+        <button id="btnSwapAspect" title="Scambia verticale / orizzontale">⇄ Vert./Oriz.</button>
+      </div>
+
+      <h3>Raddrizza</h3>
+      <div id="grp-geo"></div>
+
+      <h3>Ruota e rifletti</h3>
+      <div class="row-btns three">
+        <button id="btnRotL">⟲ 90°</button>
+        <button id="btnRotR">⟳ 90°</button>
+        <button id="btnFlip">⇋ Rifletti</button>
+      </div>
+
+      <button id="btnCropReset" class="ghost wide">Ripristina ritaglio</button>
+      <button id="btnCropDone" class="primary wide">Fatto</button>
+      <p class="hint">Trascina gli angoli o i lati del riquadro; trascina l'interno per spostarlo.</p>
+    </div>
+  </aside>
+</main>
+
+<dialog id="dlgExport">
+  <form method="dialog">
+    <h2>Salva la foto</h2>
+    <label class="field">Dimensione
+      <select id="exSize">
+        <option value="0" id="exSizeOrig">Originale</option>
+        <option value="3840">Grande · 3840 px (stampa, schermo 4K)</option>
+        <option value="2048">Media · 2048 px (email, web)</option>
+        <option value="1280">Piccola · 1280 px (WhatsApp)</option>
+      </select>
+    </label>
+    <label class="field">Qualità <output id="exQOut">92</output>
+      <input type="range" id="exQ" min="60" max="100" step="1" value="92">
+    </label>
+    <p id="exInfo" class="small"></p>
+    <div class="actions">
+      <button value="cancel" class="ghost">Annulla</button>
+      <button value="ok" class="primary">Salva</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
