@@ -158,3 +158,6 @@ dialog h2 { margin: 0 0 16px; font-size: 20px; }
   .bar button { min-height: 36px; }
 }
 #toast { white-space: normal; text-align: center; border-radius: 14px; width: max-content; line-height: 1.35; }
+#stage.zoomed #view { cursor: grab; }
+#stage.zoomed.panning #view { cursor: grabbing; }
+#stage.zoomed.picking #view { cursor: crosshair; }

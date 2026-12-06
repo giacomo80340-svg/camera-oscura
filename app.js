@@ -6,7 +6,8 @@ import LibRaw from './vendor/libraw/index.js';
 
 const $ = (s) => document.querySelector(s);
 const RAW_EXT = new Set('cr2 cr3 crw nef nrw arw srf sr2 raf orf rw2 pef dng srw x3f 3fr fff iiq mos mrw erf kdc dcr rwl raw'.split(' '));
-const PREVIEW_EDGE = 2048;
+// Anteprima alla risoluzione dello schermo (in pixel fisici), tra 2048 e 3200 px sul lato lungo.
+const PREVIEW_EDGE = Math.round(Math.min(3200, Math.max(2048, Math.max(screen.width, screen.height) * (window.devicePixelRatio || 1))));
 const LUT_SCALE = 8192;          // indice tabella = valore lineare × 8192 (copre 0…8, cioè +3 stop oltre il bianco)
 const LUT_SIZE = 65536;
 
@@ -37,7 +38,10 @@ let prevPhotoAdj = null;      // regolazioni della foto aperta prima
 let showBefore = false, cropMode = false, picking = false; // picking: false | 'white' | 'gray'
 let graySel = null;            // riquadro di selezione del cartoncino grigio
 let needProcess = true, rafId = 0;
-let viewMap = null;           // mappatura fotogramma → canvas
+let viewMap = null;           // mappatura fotogramma (pixel del file originale) → canvas
+let zoom = null;              // null = foto intera; { level: 1|2, cx, cy } = 100%/200% centrato su (cx, cy)
+let zoomTile = null;          // porzione visibile elaborata a piena risoluzione
+let tileTimer = 0, pan = null;
 let drag = null;
 let previewRGBA = null;
 
@@ -45,6 +49,10 @@ const view = $('#view');
 const vctx = view.getContext('2d');
 const proc = document.createElement('canvas');
 const pctx = proc.getContext('2d', { willReadFrequently: true });
+// Anteprima leggera (metà risoluzione) usata solo mentre si trascina un cursore, per restare fluidi.
+const procD = document.createElement('canvas');
+const pctxD = procD.getContext('2d', { willReadFrequently: true });
+let draftRGBA = null, shown = proc, interacting = false;
 
 // ---------- Interfaccia: cursori ----------
 const sliderEls = {};
@@ -146,12 +154,15 @@ async function openFile(file) {
     };
     proc.width = photo.prev.w; proc.height = photo.prev.h;
     previewRGBA = pctx.createImageData(proc.width, proc.height);
+    photo.draft = makePreview({ w: photo.prev.w, h: photo.prev.h, data: photo.prev.data, scale: 1 }, Math.max(photo.prev.w, photo.prev.h) / 2);
+    procD.width = photo.draft.w; procD.height = photo.draft.h;
+    draftRGBA = pctxD.createImageData(procD.width, procD.height);
     const saved = loadEdits(photo.key);
     state = saved || { adj: { ...DEFAULT_ADJ }, geo: defaultGeo() };
     committed = clone(state); past = []; future = [];
-    showBefore = false; setCropMode(false); setPicking(false);
+    showBefore = false; zoom = null; zoomTile = null; setCropMode(false); setPicking(false); setZoom(null);
     $('#empty').hidden = true;
-    for (const id of ['#btnBefore', '#btnExport', '#btnAuto', '#btnPicker', '#btnGray']) $(id).disabled = false;
+    for (const id of ['#btnBefore', '#btnExport', '#btnAuto', '#btnPicker', '#btnGray', '#btnZoom']) $(id).disabled = false;
     $('#btnPrev').hidden = !prevPhotoAdj;
     showInfo();
     syncUI();
@@ -226,7 +237,7 @@ function makePreview(full, maxEdge) {
   const s = Math.max(1, Math.max(w, h) / maxEdge);
   const pw = Math.max(1, Math.round(w / s)), ph = Math.max(1, Math.round(h / s));
   const out = new Float32Array(pw * ph * 3);
-  const inv = 1 / 65535;
+  const inv = 1 / (full.scale || 65535);
   const xs = new Int32Array(pw + 1);
   for (let x = 0; x <= pw; x++) xs[x] = Math.min(w, Math.floor(x * w / pw));
   for (let y = 0; y < ph; y++) {
@@ -364,10 +375,20 @@ function invalidate(colors) {
 function render() {
   rafId = 0;
   if (photo && needProcess) {
-    const p = photo.prev;
-    processPixels(p.data, 0, p.w * p.h, 1, showBefore ? DEFAULT_ADJ : state.adj, previewRGBA.data);
-    pctx.putImageData(previewRGBA, 0, 0);
-    drawHistogram(previewRGBA.data);
+    const adj = showBefore ? DEFAULT_ADJ : state.adj;
+    if (interacting) {
+      const p = photo.draft;
+      processPixels(p.data, 0, p.w * p.h, 1, adj, draftRGBA.data);
+      pctxD.putImageData(draftRGBA, 0, 0);
+      drawHistogram(draftRGBA.data);
+      shown = procD;
+    } else {
+      const p = photo.prev;
+      processPixels(p.data, 0, p.w * p.h, 1, adj, previewRGBA.data);
+      pctx.putImageData(previewRGBA, 0, 0);
+      drawHistogram(previewRGBA.data);
+      shown = proc;
+    }
     needProcess = false;
   }
   draw();
@@ -381,20 +402,46 @@ function draw() {
   vctx.setTransform(1, 0, 0, 1, 0, 0);
   vctx.clearRect(0, 0, cw, ch);
   if (!photo) return;
-  const [W, H] = frameDims(proc.width, proc.height, state.geo);
+  // Tutte le coordinate del fotogramma sono in pixel del file originale.
+  const iw = photo.full.w, ih = photo.full.h;
+  const [W, H] = frameDims(iw, ih, state.geo);
   const region = cropMode ? { x: 0, y: 0, w: 1, h: 1 } : state.geo.crop;
-  const pad = (cropMode ? 36 : 18) * dpr;
   const rw = region.w * W, rh = region.h * H;
-  const k = Math.max(0.01, Math.min((cw - 2 * pad) / rw, (ch - 2 * pad) / rh));
-  const ox = (cw - rw * k) / 2 - region.x * W * k, oy = (ch - rh * k) / 2 - region.y * H * k;
-  viewMap = { k, ox, oy, W, H, dpr };
+  let k, ox, oy;
+  if (zoom && !cropMode) {
+    k = zoom.level;
+    // non uscire dal ritaglio
+    const hx = cw / (2 * k), hy = ch / (2 * k);
+    const x0 = region.x * W, y0 = region.y * H;
+    zoom.cx = rw <= 2 * hx ? x0 + rw / 2 : clamp(zoom.cx, x0 + hx, x0 + rw - hx);
+    zoom.cy = rh <= 2 * hy ? y0 + rh / 2 : clamp(zoom.cy, y0 + hy, y0 + rh - hy);
+    ox = cw / 2 - zoom.cx * k; oy = ch / 2 - zoom.cy * k;
+  } else {
+    const pad = (cropMode ? 36 : 18) * dpr;
+    k = Math.max(1e-4, Math.min((cw - 2 * pad) / rw, (ch - 2 * pad) / rh));
+    ox = (cw - rw * k) / 2 - region.x * W * k; oy = (ch - rh * k) / 2 - region.y * H * k;
+  }
+  viewMap = { k, ox, oy, W, H, dpr, iw, ih, cw, ch };
 
   vctx.save();
   vctx.translate(ox, oy); vctx.scale(k, k);
   vctx.beginPath();
   vctx.rect(region.x * W, region.y * H, rw, rh);
   vctx.clip();
-  drawFrame(vctx, proc, proc.width, proc.height, state.geo);
+  vctx.save();
+  drawFrame(vctx, shown, iw, ih, state.geo);  // anteprima stirata alle dimensioni originali
+  vctx.restore();
+  if (zoom && !cropMode) {
+    const vis = visibleImageRect();
+    const fresh = zoomTile && zoomTile.key === tileKey();
+    if (fresh) {
+      const m = frameMatrix(iw, ih, state.geo);
+      vctx.transform(m.a, m.b, m.c, m.d, m.e, m.f);
+      vctx.imageSmoothingEnabled = k < 1;
+      vctx.drawImage(zoomTile.canvas, zoomTile.x - iw / 2, zoomTile.y - ih / 2);
+    }
+    if (!fresh || !covers(zoomTile, vis)) scheduleTile();
+  }
   vctx.restore();
   if (cropMode) drawCropOverlay();
   if (graySel) {
@@ -406,6 +453,62 @@ function draw() {
     vctx.setLineDash([6 * dpr, 4 * dpr]); vctx.strokeStyle = '#e8c27a'; vctx.strokeRect(x, y, w, h);
     vctx.restore();
   }
+}
+
+// ---------- Zoom al 100%: la parte visibile viene elaborata dal file originale ----------
+const tileKey = () => JSON.stringify(showBefore ? DEFAULT_ADJ : state.adj);
+const covers = (t, r) => t && r && t.x <= r.x && t.y <= r.y && t.x + t.w >= r.x + r.w && t.y + t.h >= r.y + r.h;
+function visibleImageRect() {
+  const { k, ox, oy, iw, ih, cw, ch } = viewMap;
+  const m = frameMatrix(iw, ih, state.geo).inverse();
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const [px, py] of [[0, 0], [cw, 0], [0, ch], [cw, ch]]) {
+    const q = m.transformPoint(new DOMPoint((px - ox) / k, (py - oy) / k));
+    x0 = Math.min(x0, q.x + iw / 2); x1 = Math.max(x1, q.x + iw / 2);
+    y0 = Math.min(y0, q.y + ih / 2); y1 = Math.max(y1, q.y + ih / 2);
+  }
+  x0 = clamp(Math.floor(x0) - 2, 0, iw); y0 = clamp(Math.floor(y0) - 2, 0, ih);
+  x1 = clamp(Math.ceil(x1) + 2, 0, iw); y1 = clamp(Math.ceil(y1) + 2, 0, ih);
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+function scheduleTile() {
+  clearTimeout(tileTimer);
+  tileTimer = setTimeout(renderTile, pan ? 250 : 60);
+}
+function renderTile() {
+  if (!photo || !zoom || cropMode || !viewMap) return;
+  const r = visibleImageRect();
+  if (r.w < 1 || r.h < 1) return;
+  // un po' di margine intorno, così spostandosi di poco resta nitido
+  const mx = Math.round(r.w * 0.25), my = Math.round(r.h * 0.25);
+  const x = Math.max(0, r.x - mx), y = Math.max(0, r.y - my);
+  const w = Math.min(photo.full.w, r.x + r.w + mx) - x, h = Math.min(photo.full.h, r.y + r.h + my) - y;
+  const adj = showBefore ? DEFAULT_ADJ : state.adj;
+  const c = zoomTile && zoomTile.canvas.width === w && zoomTile.canvas.height === h ? zoomTile.canvas : document.createElement('canvas');
+  c.width = w; c.height = h;
+  const cx = c.getContext('2d');
+  const id = cx.createImageData(w, h), fw = photo.full.w;
+  for (let row = 0; row < h; row++) {
+    processPixels(photo.full.data, ((y + row) * fw + x) * 3, w, 1 / 65535, adj, id.data.subarray(row * w * 4, (row + 1) * w * 4));
+  }
+  cx.putImageData(id, 0, 0);
+  zoomTile = { canvas: c, x, y, w, h, key: tileKey() };
+  draw();
+}
+function setZoom(level, at) {
+  if (!photo || (level && !viewMap)) return;
+  if (level && cropMode) setCropMode(false);
+  if (!level) { zoom = null; zoomTile = null; }
+  else {
+    const { k, ox, oy, cw, ch } = viewMap;
+    const p = at || { x: cw / 2, y: ch / 2 };
+    const fx = (p.x - ox) / k, fy = (p.y - oy) / k;   // punto del fotogramma sotto il cursore
+    zoom = { level, cx: fx + (cw / 2 - p.x) / level, cy: fy + (ch / 2 - p.y) / level };
+  }
+  $('#btnZoom').textContent = zoom ? 'Zoom ' + zoom.level * 100 + '%' : 'Zoom: adatta';
+  $('#btnZoom').setAttribute('aria-pressed', !!zoom);
+  $('#stage').classList.toggle('zoomed', !!zoom);
+  invalidate(false);
 }
 
 function cropRectPx() {
@@ -457,7 +560,7 @@ const hctx = $('#histo').getContext('2d');
 function drawHistogram(px) {
   const bins = [new Uint32Array(256), new Uint32Array(256), new Uint32Array(256)];
   const n = px.length;
-  const step = n > 4e6 * 4 ? 8 : 4;
+  const step = Math.max(1, Math.floor(n / 4 / 600000)) * 4;
   for (let i = 0; i < n; i += step) { bins[0][px[i]]++; bins[1][px[i + 1]]++; bins[2][px[i + 2]]++; }
   const total = n / step;
   const lo = (bins[0][0] + bins[1][0] + bins[2][0]) / (3 * total), hi = (bins[0][255] + bins[1][255] + bins[2][255]) / (3 * total);
@@ -483,7 +586,7 @@ function setCropMode(on) {
   cropMode = on;
   document.querySelectorAll('.tab').forEach((t) => t.classList.toggle('active', (t.dataset.tab === 'crop') === on));
   $('#tab-adjust').hidden = on; $('#tab-crop').hidden = !on;
-  if (on) setPicking(false);
+  if (on) { setPicking(false); if (zoom) { zoom = null; zoomTile = null; setZoom(null); } }
   invalidate(false);
 }
 function eventPoint(e) {
@@ -565,6 +668,13 @@ view.addEventListener('pointerdown', (e) => {
     e.preventDefault();
     return;
   }
+  if (zoom && !cropMode) {
+    pan = { start: p, cx: zoom.cx, cy: zoom.cy };
+    view.setPointerCapture(e.pointerId);
+    $('#stage').classList.add('panning');
+    e.preventDefault();
+    return;
+  }
   if (!cropMode) return;
   const hit = hitTest(p, e.pointerType !== 'mouse');
   if (!hit) return;
@@ -576,6 +686,12 @@ view.addEventListener('pointermove', (e) => {
   if (!photo) return;
   const p = eventPoint(e);
   if (graySel) { graySel.b = p; invalidate(false); return; }
+  if (pan) {
+    zoom.cx = pan.cx - (p.x - pan.start.x) / zoom.level;
+    zoom.cy = pan.cy - (p.y - pan.start.y) / zoom.level;
+    invalidate(false);
+    return;
+  }
   if (!cropMode) return;
   if (drag) { applyDrag(p); invalidate(false); return; }
   const hit = hitTest(p, e.pointerType !== 'mouse');
@@ -583,10 +699,15 @@ view.addEventListener('pointermove', (e) => {
 });
 const endDrag = () => {
   if (graySel) { const s = graySel; graySel = null; calibrateGray(s.a, s.b); invalidate(false); return; }
+  if (pan) { pan = null; $('#stage').classList.remove('panning'); scheduleTile(); return; }
   if (drag) { drag = null; commit(); invalidate(false); }
 };
 view.addEventListener('pointerup', endDrag);
-view.addEventListener('pointercancel', () => { graySel = null; drag = null; invalidate(false); });
+view.addEventListener('pointercancel', () => { graySel = null; drag = null; pan = null; invalidate(false); });
+view.addEventListener('dblclick', (e) => {
+  if (!photo || cropMode || picking) return;
+  setZoom(zoom ? null : 1, eventPoint(e));
+});
 
 // ---------- Contagocce: bianco neutro e cartoncino grigio 18% ----------
 const PICK_HINTS = {
@@ -606,10 +727,11 @@ function setPicking(mode) {
 }
 // Canvas → coordinate dell'anteprima (pixel dell'immagine, origine in alto a sinistra)
 function canvasToImage(p) {
-  const { k, ox, oy } = viewMap;
-  const m = frameMatrix(proc.width, proc.height, state.geo).inverse();
+  const { k, ox, oy, iw, ih } = viewMap;
+  const m = frameMatrix(iw, ih, state.geo).inverse();
   const ip = m.transformPoint(new DOMPoint((p.x - ox) / k, (p.y - oy) / k));
-  return { x: ip.x + photo.prev.w / 2, y: ip.y + photo.prev.h / 2 };
+  const sx = photo.prev.w / iw, sy = photo.prev.h / ih;
+  return { x: (ip.x + iw / 2) * sx, y: (ip.y + ih / 2) * sy };
 }
 // Media lineare (prima delle regolazioni) dei pixel dell'anteprima nell'area indicata sul canvas.
 function sampleArea(a, b, radius) {
@@ -785,6 +907,7 @@ function setBefore(on) {
 }
 $('#btnBefore').onclick = () => setBefore(!showBefore);
 $('#btnAuto').onclick = autoAdjust;
+$('#btnZoom').onclick = () => setZoom(!zoom ? 1 : zoom.level === 1 ? 2 : null);
 $('#btnPicker').onclick = () => { if (cropMode) setCropMode(false); setPicking(picking === 'white' ? false : 'white'); };
 $('#btnGray').onclick = () => { if (cropMode) setCropMode(false); setPicking(picking === 'gray' ? false : 'gray'); };
 $('#btnResetAdj').onclick = () => { state.adj = { ...DEFAULT_ADJ }; commit(); syncUI(); invalidate(true); };
@@ -851,6 +974,7 @@ window.addEventListener('keydown', (e) => {
   else if (mod && e.key.toLowerCase() === 'o') { e.preventDefault(); $('#file').click(); }
   else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); $('#btnExport').click(); }
   else if (e.key === '\\') setBefore(!showBefore);
+  else if (e.key.toLowerCase() === 'z' && !mod) setZoom(zoom ? null : 1);
   else if (e.key === 'Escape') { if (picking) setPicking(false); else if (cropMode) setCropMode(false); }
   else if (e.key === 'Enter' && cropMode && !e.target.matches('button')) setCropMode(false);
 });
@@ -866,4 +990,7 @@ const stage = $('#stage');
 }));
 
 new ResizeObserver(() => invalidate(false)).observe(stage);
+$('#panel').addEventListener('pointerdown', (e) => { if (e.target.matches('input[type=range]')) interacting = true; });
+window.addEventListener('pointerup', () => { if (interacting) { interacting = false; invalidate(true); } });
+window.addEventListener('pointercancel', () => { if (interacting) { interacting = false; invalidate(true); } });
 syncUI();
