@@ -161,3 +161,4 @@ dialog h2 { margin: 0 0 16px; font-size: 20px; }
 #stage.zoomed #view { cursor: grab; }
 #stage.zoomed.panning #view { cursor: grabbing; }
 #stage.zoomed.picking #view { cursor: crosshair; }
+.row-btns.looks { margin-top: 0; }

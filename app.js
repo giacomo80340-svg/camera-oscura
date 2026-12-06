@@ -25,7 +25,8 @@ const ADJ = [
   { key: 'vibrance', label: 'Vividezza', group: 'color', min: -100, max: 100, step: 1 },
   { key: 'saturation', label: 'Saturazione', group: 'color', min: -100, max: 100, step: 1, cls: 'track-sat' },
 ];
-const DEFAULT_ADJ = Object.fromEntries(ADJ.map((d) => [d.key, 0]));
+// look: 1 = profilo "Fotocamera" (curva di contrasto di base, come il JPEG della fotocamera), 0 = "Neutro" (RAW lineare puro)
+const DEFAULT_ADJ = { ...Object.fromEntries(ADJ.map((d) => [d.key, 0])), look: 1 };
 const defaultGeo = () => ({ rot90: 0, flip: false, angle: 0, crop: { x: 0, y: 0, w: 1, h: 1 }, aspect: null });
 const clone = (o) => JSON.parse(JSON.stringify(o));
 
@@ -88,7 +89,8 @@ function syncUI() {
   $('#btnUndo').disabled = !photo || !past.length;
   $('#btnRedo').disabled = !photo || !future.length;
   $('#btnFlip').setAttribute('aria-pressed', state.geo.flip);
-  const anyAdj = ADJ.some((d) => state.adj[d.key] !== 0);
+  const anyAdj = ADJ.some((d) => state.adj[d.key] !== 0) || state.adj.look === 0;
+  document.querySelectorAll('[data-look]').forEach((b) => b.classList.toggle('active', +b.dataset.look === (state.adj.look === 0 ? 0 : 1)));
   $('#btnResetAdj').disabled = !photo || !anyAdj;
 }
 
@@ -297,8 +299,14 @@ function monotoneSpline(xs, ys) {
 }
 
 const lutCache = new Map();
+// Curva di base del profilo "Fotocamera" (spazio sRGB). Ricavata confrontando la decodifica RAW
+// con i JPEG generati dalla Sony α7 II sugli stessi scatti: neri più profondi e luci più brillanti.
+const LOOK_X = [0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1];
+const LOOK_Y = [0, 0.04, 0.09, 0.165, 0.255, 0.39, 0.565, 0.745, 0.87, 0.955, 1];
+let lookCurve = null;
 function toneLUT(adj) {
-  const key = [adj.contrast, adj.highlights, adj.shadows, adj.whites, adj.blacks].join(',');
+  const look = adj.look !== 0;
+  const key = [adj.contrast, adj.highlights, adj.shadows, adj.whites, adj.blacks, look].join(',');
   let lut = lutCache.get(key);
   if (lut) return lut;
   const c = adj.contrast / 100, hl = adj.highlights / 100, sh = adj.shadows / 100, w = adj.whites / 100, bl = adj.blacks / 100;
@@ -312,7 +320,8 @@ function toneLUT(adj) {
     const v = i / LUT_SCALE;
     let p = v <= 0.0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - 0.055;
     p = (p - bp) / (wp - bp);
-    const y = p <= 0 ? 0 : p >= 1.6 ? 1 : f(p);
+    let y = p <= 0 ? 0 : p >= 1.6 ? 1 : f(p);
+    if (look) { lookCurve = lookCurve || monotoneSpline(LOOK_X, LOOK_Y); y = y <= 0 ? 0 : y >= 1 ? 1 : lookCurve(y); }
     lut[i] = y <= 0 ? 0 : y >= 1 ? 255 : Math.round(y * 255);
   }
   if (lutCache.size > 40) lutCache.clear();
@@ -836,8 +845,8 @@ function autoAdjust() {
   state.adj.highlights = recover ? -50 : 0;
   state.adj.shadows = p01 < 0.004 ? 25 : 10;
   state.adj.blacks = -5;
-  state.adj.contrast = 10;
-  state.adj.vibrance = 15;
+  state.adj.contrast = 5;
+  state.adj.vibrance = 10;
   commit(); syncUI(); invalidate(true);
   toast('Regolazione automatica applicata: puoi rifinire a mano.');
 }
@@ -907,6 +916,10 @@ function setBefore(on) {
 }
 $('#btnBefore').onclick = () => setBefore(!showBefore);
 $('#btnAuto').onclick = autoAdjust;
+document.querySelectorAll('[data-look]').forEach((b) => (b.onclick = () => {
+  if (!photo) return;
+  state.adj.look = +b.dataset.look; commit(); syncUI(); invalidate(true);
+}));
 $('#btnZoom').onclick = () => setZoom(!zoom ? 1 : zoom.level === 1 ? 2 : null);
 $('#btnPicker').onclick = () => { if (cropMode) setCropMode(false); setPicking(picking === 'white' ? false : 'white'); };
 $('#btnGray').onclick = () => { if (cropMode) setCropMode(false); setPicking(picking === 'gray' ? false : 'gray'); };
