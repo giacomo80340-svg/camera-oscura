@@ -36,7 +36,8 @@
         <h1>Trascina qui una foto</h1>
         <p>oppure premi <b>Apri foto</b> in alto.<br>Vanno bene i file RAW (Canon, Nikon, Sony, Fuji, Olympus, Panasonic, Pentax, DNG…) e anche JPEG.</p>
         <ol>
-          <li><b>Contagocce bianco</b>: clicca su qualcosa che nella realtà è bianco o grigio, e i colori si correggono da soli.</li>
+          <li><b>Contagocce bianco</b>: clicca su qualcosa che nella realtà è bianco o grigio, e i colori si correggono da soli.<br>
+            Se nello scatto c'è un <b>cartoncino grigio 18%</b>, usa quel pulsante e trascina un riquadro sul cartoncino: corregge colori <i>ed</i> esposizione.</li>
           <li><b>Luce</b>: regola Esposizione, Alte luci e Ombre guardando l'istogramma.</li>
           <li><b>Ritaglia</b>: scegli le proporzioni, trascina gli angoli, raddrizza.</li>
           <li><b>Salva JPEG</b>: la foto originale non viene mai toccata.</li>
@@ -67,6 +68,7 @@
         <button id="btnAuto" disabled>Automatico</button>
         <button id="btnPicker" disabled><span class="dropper"></span>Contagocce bianco</button>
       </div>
+      <button id="btnGray" class="wide" disabled title="Bilancia i colori e l'esposizione su un cartoncino grigio al 18%"><span class="dropper gray"></span>Cartoncino grigio 18%</button>
       <button id="btnPrev" class="ghost wide" hidden>Usa le regolazioni della foto precedente</button>
 
       <h3>Bilanciamento del bianco</h3>

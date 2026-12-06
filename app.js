@@ -15,7 +15,7 @@ const sign = (v, d = 0) => (v > 0 ? '+' : v < 0 ? '−' : '') + Math.abs(v).toFi
 const ADJ = [
   { key: 'temp', label: 'Temperatura', group: 'wb', min: -100, max: 100, step: 1, cls: 'track-temp' },
   { key: 'tint', label: 'Tinta', group: 'wb', min: -100, max: 100, step: 1, cls: 'track-tint' },
-  { key: 'exposure', label: 'Esposizione', group: 'light', min: -4, max: 4, step: 0.05, fmt: (v) => sign(v, 2) },
+  { key: 'exposure', label: 'Esposizione', group: 'light', min: -4, max: 4, step: 0.01, fmt: (v) => sign(v, 2) },
   { key: 'contrast', label: 'Contrasto', group: 'light', min: -100, max: 100, step: 1 },
   { key: 'highlights', label: 'Alte luci', group: 'light', min: -100, max: 100, step: 1 },
   { key: 'shadows', label: 'Ombre', group: 'light', min: -100, max: 100, step: 1 },
@@ -34,7 +34,8 @@ let committed = clone(state);
 let past = [], future = [];
 let photo = null;             // { name, key, full:{w,h,data}, prev:{w,h,data}, meta }
 let prevPhotoAdj = null;      // regolazioni della foto aperta prima
-let showBefore = false, cropMode = false, picking = false;
+let showBefore = false, cropMode = false, picking = false; // picking: false | 'white' | 'gray'
+let graySel = null;            // riquadro di selezione del cartoncino grigio
 let needProcess = true, rafId = 0;
 let viewMap = null;           // mappatura fotogramma → canvas
 let drag = null;
@@ -150,7 +151,7 @@ async function openFile(file) {
     committed = clone(state); past = []; future = [];
     showBefore = false; setCropMode(false); setPicking(false);
     $('#empty').hidden = true;
-    for (const id of ['#btnBefore', '#btnExport', '#btnAuto', '#btnPicker']) $(id).disabled = false;
+    for (const id of ['#btnBefore', '#btnExport', '#btnAuto', '#btnPicker', '#btnGray']) $(id).disabled = false;
     $('#btnPrev').hidden = !prevPhotoAdj;
     showInfo();
     syncUI();
@@ -396,6 +397,15 @@ function draw() {
   drawFrame(vctx, proc, proc.width, proc.height, state.geo);
   vctx.restore();
   if (cropMode) drawCropOverlay();
+  if (graySel) {
+    const x = Math.min(graySel.a.x, graySel.b.x), y = Math.min(graySel.a.y, graySel.b.y);
+    const w = Math.abs(graySel.a.x - graySel.b.x), h = Math.abs(graySel.a.y - graySel.b.y);
+    vctx.save();
+    vctx.lineWidth = 2 * dpr;
+    vctx.strokeStyle = '#000'; vctx.strokeRect(x, y, w, h);
+    vctx.setLineDash([6 * dpr, 4 * dpr]); vctx.strokeStyle = '#e8c27a'; vctx.strokeRect(x, y, w, h);
+    vctx.restore();
+  }
 }
 
 function cropRectPx() {
@@ -548,7 +558,13 @@ function fitAspect(A) {
 view.addEventListener('pointerdown', (e) => {
   if (!photo) return;
   const p = eventPoint(e);
-  if (picking) { pickWhite(p); return; }
+  if (picking === 'white') { pickWhite(p); return; }
+  if (picking === 'gray') {
+    graySel = { a: p, b: p };
+    view.setPointerCapture(e.pointerId);
+    e.preventDefault();
+    return;
+  }
   if (!cropMode) return;
   const hit = hitTest(p, e.pointerType !== 'mouse');
   if (!hit) return;
@@ -557,51 +573,119 @@ view.addEventListener('pointerdown', (e) => {
   e.preventDefault();
 });
 view.addEventListener('pointermove', (e) => {
-  if (!photo || !cropMode) return;
+  if (!photo) return;
   const p = eventPoint(e);
+  if (graySel) { graySel.b = p; invalidate(false); return; }
+  if (!cropMode) return;
   if (drag) { applyDrag(p); invalidate(false); return; }
   const hit = hitTest(p, e.pointerType !== 'mouse');
   view.style.cursor = hit ? CURSORS[hit] : 'default';
 });
-const endDrag = () => { if (drag) { drag = null; commit(); invalidate(false); } };
+const endDrag = () => {
+  if (graySel) { const s = graySel; graySel = null; calibrateGray(s.a, s.b); invalidate(false); return; }
+  if (drag) { drag = null; commit(); invalidate(false); }
+};
 view.addEventListener('pointerup', endDrag);
-view.addEventListener('pointercancel', endDrag);
+view.addEventListener('pointercancel', () => { graySel = null; drag = null; invalidate(false); });
 
-// ---------- Contagocce per il bilanciamento del bianco ----------
-function setPicking(on) {
-  picking = on;
-  $('#stage').classList.toggle('picking', on);
-  $('#pickHint').hidden = !on;
-  $('#btnPicker').setAttribute('aria-pressed', on);
-  if (!on) view.style.cursor = '';
+// ---------- Contagocce: bianco neutro e cartoncino grigio 18% ----------
+const PICK_HINTS = {
+  white: 'Clicca su un punto <b>bianco o grigio</b> della foto · <kbd>Esc</kbd> per annullare',
+  gray: 'Trascina un riquadro <b>dentro il cartoncino grigio 18%</b> (o clicca al centro) · <kbd>Esc</kbd> per annullare',
+};
+function setPicking(mode) {
+  picking = mode || false;
+  graySel = null;
+  $('#stage').classList.toggle('picking', !!picking);
+  $('#pickHint').hidden = !picking;
+  if (picking) $('#pickHint').innerHTML = PICK_HINTS[picking];
+  $('#btnPicker').setAttribute('aria-pressed', picking === 'white');
+  $('#btnGray').setAttribute('aria-pressed', picking === 'gray');
+  if (!picking) view.style.cursor = '';
+  invalidate(false);
 }
-function pickWhite(p) {
+// Canvas → coordinate dell'anteprima (pixel dell'immagine, origine in alto a sinistra)
+function canvasToImage(p) {
   const { k, ox, oy } = viewMap;
-  const fx = (p.x - ox) / k, fy = (p.y - oy) / k;
   const m = frameMatrix(proc.width, proc.height, state.geo).inverse();
-  const ip = m.transformPoint(new DOMPoint(fx, fy));
-  const pw = photo.prev.w, ph = photo.prev.h;
-  const ix = Math.round(ip.x + pw / 2), iy = Math.round(ip.y + ph / 2);
-  if (ix < 0 || iy < 0 || ix >= pw || iy >= ph) return;
-  let r = 0, g = 0, b = 0, n = 0, clipped = false;
-  const d = photo.prev.data;
-  for (let y = Math.max(0, iy - 3); y <= Math.min(ph - 1, iy + 3); y++)
-    for (let x = Math.max(0, ix - 3); x <= Math.min(pw - 1, ix + 3); x++) {
-      const o = (y * pw + x) * 3;
-      r += d[o]; g += d[o + 1]; b += d[o + 2]; n++;
-      if (d[o] > 0.97 || d[o + 1] > 0.97 || d[o + 2] > 0.97) clipped = true;
+  const ip = m.transformPoint(new DOMPoint((p.x - ox) / k, (p.y - oy) / k));
+  return { x: ip.x + photo.prev.w / 2, y: ip.y + photo.prev.h / 2 };
+}
+// Media lineare (prima delle regolazioni) dei pixel dell'anteprima nell'area indicata sul canvas.
+function sampleArea(a, b, radius) {
+  const pw = photo.prev.w, ph = photo.prev.h, d = photo.prev.data;
+  const pts = [];
+  if (Math.abs(a.x - b.x) < 8 && Math.abs(a.y - b.y) < 8) {
+    const c = canvasToImage(a), cx = Math.round(c.x), cy = Math.round(c.y);
+    for (let y = cy - radius; y <= cy + radius; y++) for (let x = cx - radius; x <= cx + radius; x++) pts.push([x, y]);
+  } else {
+    const x0 = Math.min(a.x, b.x), x1 = Math.max(a.x, b.x), y0 = Math.min(a.y, b.y), y1 = Math.max(a.y, b.y);
+    const N = 48;
+    for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+      const c = canvasToImage({ x: x0 + (x1 - x0) * i / N, y: y0 + (y1 - y0) * j / N });
+      pts.push([Math.round(c.x), Math.round(c.y)]);
     }
-  r /= n; g /= n; b /= n;
-  if (r < 1e-4 || g < 1e-4 || b < 1e-4) { toast('Punto troppo scuro: scegli una zona grigia o bianca più luminosa.'); return; }
-  const temp = Math.log2(b / r) / (2 * K_TEMP);
-  const tint = -Math.log2(Math.sqrt(r * b) / g) / K_TINT;
+  }
+  let r = 0, g = 0, bl = 0, n = 0, clipped = 0, sumL = 0, sumL2 = 0;
+  for (const [x, y] of pts) {
+    if (x < 0 || y < 0 || x >= pw || y >= ph) continue;
+    const o = (y * pw + x) * 3;
+    r += d[o]; g += d[o + 1]; bl += d[o + 2]; n++;
+    const L = 0.2126 * d[o] + 0.7152 * d[o + 1] + 0.0722 * d[o + 2];
+    sumL += L; sumL2 += L * L;
+    if (d[o] > 0.97 || d[o + 1] > 0.97 || d[o + 2] > 0.97) clipped++;
+  }
+  if (!n) return null;
+  const mean = sumL / n, sd = Math.sqrt(Math.max(0, sumL2 / n - mean * mean));
+  return { r: r / n, g: g / n, b: bl / n, n, clipped: clipped / n, cv: mean > 0 ? sd / mean : 1 };
+}
+function neutralWB(s) {
+  const temp = Math.log2(s.b / s.r) / (2 * K_TEMP);
+  const tint = -Math.log2(Math.sqrt(s.r * s.b) / s.g) / K_TINT;
   state.adj.temp = Math.round(clamp(temp, -100, 100));
   state.adj.tint = Math.round(clamp(tint, -100, 100));
+  return Math.abs(temp) > 100 || Math.abs(tint) > 100;
+}
+// Colore che il campione avrà nel JPEG con le regolazioni indicate
+function renderSample(s, adj) {
+  const out = new Uint8ClampedArray(4);
+  processPixels(new Float32Array([s.r, s.g, s.b]), 0, 1, 1, adj, out);
+  return [out[0], out[1], out[2]];
+}
+function pickWhite(p) {
+  const s = sampleArea(p, p, 3);
+  if (!s) return;
+  if (s.r < 1e-4 || s.g < 1e-4 || s.b < 1e-4) { toast('Punto troppo scuro: scegli una zona grigia o bianca più luminosa.'); return; }
+  const strong = neutralWB(s);
   setPicking(false);
   commit(); syncUI(); invalidate(true);
-  if (clipped) toast('Attenzione: il punto scelto è quasi bruciato, il risultato può essere impreciso.', 5000);
-  else if (Math.abs(temp) > 100 || Math.abs(tint) > 100) toast('Correzione molto forte: forse il punto scelto non era neutro.', 5000);
+  if (s.clipped > 0) toast('Attenzione: il punto scelto è quasi bruciato, il risultato può essere impreciso.', 5000);
+  else if (strong) toast('Correzione molto forte: forse il punto scelto non era neutro.', 5000);
   else toast('Colori corretti. Puoi rifinire con Temperatura e Tinta.');
+}
+
+// Un cartoncino grigio al 18% di riflettanza deve risultare neutro e, in sRGB, valere 118 su 255.
+const GRAY18_TARGET = 118;
+function calibrateGray(a, b) {
+  const s = sampleArea(a, b, 7);
+  if (!s) return;
+  if (s.r < 1e-4 || s.g < 1e-4 || s.b < 1e-4) { toast('Zona troppo scura: seleziona il cartoncino grigio.', 5000); return; }
+  if (s.clipped > 0.02) { toast('Il cartoncino risulta bruciato in questa foto: non si può calibrare. Serve uno scatto meno esposto.', 7000); return; }
+  const strong = neutralWB(s);
+  // cerca l'esposizione che porta la luminosità del cartoncino a 118
+  const luma = (ev) => { const [r, g, bb] = renderSample(s, { ...state.adj, exposure: ev }); return 0.2126 * r + 0.7152 * g + 0.0722 * bb; };
+  let lo = -6, hi = 6;
+  for (let i = 0; i < 30; i++) { const mid = (lo + hi) / 2; if (luma(mid) < GRAY18_TARGET) lo = mid; else hi = mid; }
+  const ev = (lo + hi) / 2;
+  state.adj.exposure = Math.round(clamp(ev, -4, 4) * 100) / 100;
+  setPicking(false);
+  commit(); syncUI(); invalidate(true);
+  const [r, g, bb] = renderSample(s, state.adj);
+  const msg = `Calibrato sul grigio 18%: il cartoncino ora vale R${r} G${g} B${bb} (obiettivo ${GRAY18_TARGET}). Esposizione ${sign(state.adj.exposure, 2)}.`;
+  if (Math.abs(ev) > 4) toast('Foto troppo sotto o sovraesposta per calibrare del tutto. ' + msg, 8000);
+  else if (s.cv > 0.12) toast('Attenzione: la zona scelta non è uniforme, forse non è solo il cartoncino. ' + msg, 8000);
+  else if (strong) toast('Correzione colore molto forte: controlla che sia davvero un cartoncino grigio neutro. ' + msg, 8000);
+  else toast(msg, 7000);
 }
 
 // ---------- Automatico ----------
@@ -701,7 +785,8 @@ function setBefore(on) {
 }
 $('#btnBefore').onclick = () => setBefore(!showBefore);
 $('#btnAuto').onclick = autoAdjust;
-$('#btnPicker').onclick = () => { if (cropMode) setCropMode(false); setPicking(!picking); };
+$('#btnPicker').onclick = () => { if (cropMode) setCropMode(false); setPicking(picking === 'white' ? false : 'white'); };
+$('#btnGray').onclick = () => { if (cropMode) setCropMode(false); setPicking(picking === 'gray' ? false : 'gray'); };
 $('#btnResetAdj').onclick = () => { state.adj = { ...DEFAULT_ADJ }; commit(); syncUI(); invalidate(true); };
 $('#btnPrev').onclick = () => {
   if (!prevPhotoAdj) return;
