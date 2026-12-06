@@ -61,7 +61,8 @@
 
     <div class="tabs" role="tablist">
       <button class="tab active" data-tab="adjust" role="tab">Colori e luce</button>
-      <button class="tab" data-tab="crop" role="tab">Ritaglia e raddrizza</button>
+      <button class="tab" data-tab="zones" role="tab">Zone</button>
+      <button class="tab" data-tab="crop" role="tab">Ritaglio e prospettiva</button>
     </div>
 
     <div id="tab-adjust" class="tabpane">
@@ -88,7 +89,40 @@
       <p class="hint">Suggerimento: doppio clic sul nome di un cursore per riportarlo a zero.</p>
     </div>
 
+    <div id="tab-zones" class="tabpane" hidden>
+      <p class="hint first">Schiarisci o scurisci solo una parte della foto, con un passaggio graduale e invisibile.</p>
+      <div class="row-btns">
+        <button id="btnAddLin" disabled>+ Sfumatura</button>
+        <button id="btnAddRad" disabled>+ Zona circolare</button>
+      </div>
+      <div id="maskList" class="mask-list"></div>
+      <div id="maskEdit" hidden>
+        <div id="grp-mask"></div>
+        <label class="check" id="mInvertWrap"><input type="checkbox" id="mInvert"> Agisci fuori dal cerchio</label>
+        <label class="check"><input type="checkbox" id="mShow"> Mostra la zona in rosso</label>
+        <button id="btnDelMask" class="ghost wide">Elimina questa zona</button>
+      </div>
+      <p class="hint" id="maskHint"></p>
+    </div>
+
     <div id="tab-crop" class="tabpane" hidden>
+      <h3>Prospettiva</h3>
+      <div id="perspIdle">
+        <p class="hint first">Per opere fotografate non perfettamente di fronte: si indicano i 4 angoli e l'opera torna rettangolare.</p>
+        <button id="btnPersp" class="wide">Correggi prospettiva (4 angoli)</button>
+        <button id="btnPerspRemove" class="ghost wide" hidden>Rimuovi correzione prospettiva</button>
+      </div>
+      <div id="perspEditBox" hidden>
+        <p class="hint first">Trascina i 4 punti bianchi sugli <b>angoli dell'opera</b>. Mentre trascini compare una lente d'ingrandimento.</p>
+        <label class="field dims-field">Misure reali dell'opera <span class="small">(facoltative: contano solo le proporzioni)</span>
+          <span class="dims"><input id="pL" type="text" inputmode="decimal" placeholder="larg."> × <input id="pA" type="text" inputmode="decimal" placeholder="alt."></span>
+        </label>
+        <div class="row-btns">
+          <button id="btnPerspCancel" class="ghost">Annulla</button>
+          <button id="btnPerspApply" class="primary">Applica</button>
+        </div>
+      </div>
+
       <h3>Proporzioni</h3>
       <div class="aspects">
         <button data-aspect="free" class="active">Libero</button>

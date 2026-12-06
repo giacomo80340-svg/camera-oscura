@@ -97,7 +97,7 @@ kbd { border: 1px solid #555; border-radius: 4px; padding: 0 5px; font-size: 12p
 .clip.lo.on { border-left-color: #5aa0ff; border-top-color: #5aa0ff; }
 .clip.hi.on { border-right-color: #ff6a5a; border-top-color: #ff6a5a; }
 
-.tabs { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; margin: 14px 0 4px; }
+.tabs { display: grid; grid-template-columns: 1fr 0.7fr 1.2fr; gap: 6px; margin: 14px 0 4px; }
 .tab { padding: 9px 6px; font-size: 14px; white-space: normal; }
 .tab.active { background: #4a4234; border-color: var(--accent); }
 
@@ -162,3 +162,13 @@ dialog h2 { margin: 0 0 16px; font-size: 20px; }
 #stage.zoomed.panning #view { cursor: grabbing; }
 #stage.zoomed.picking #view { cursor: crosshair; }
 .row-btns.looks { margin-top: 0; }
+.hint.first { margin-top: 12px; }
+.mask-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 14px 0 6px; }
+.mask-list button { padding: 6px 10px; min-height: 34px; font-size: 14px; }
+#maskEdit { margin-top: 10px; }
+.check { display: flex; align-items: center; gap: 8px; margin: 8px 0; cursor: pointer; }
+.check input { width: 18px; height: 18px; accent-color: var(--accent); }
+.dims-field { margin-top: 12px; }
+.dims { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.dims input { width: 90px; padding: 8px 10px; background: var(--btn); border: 1px solid var(--line); border-radius: var(--radius); }
+#stage.handles #view { cursor: default; }

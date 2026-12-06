@@ -19,8 +19,17 @@ Le foto non vengono mai caricate su internet: tutto avviene sul computer di chi 
    *"Usa le regolazioni della foto precedente"*.
 4. **Luce**: Esposizione, Contrasto, Alte luci, Ombre, Bianchi, Neri. I triangolini sull'istogramma
    si accendono quando ci sono ombre chiuse (blu) o luci bruciate (rosso).
-5. **Ritaglia e raddrizza**: proporzioni fisse o libere, angolo, rotazione di 90°, rifletti.
-6. **Salva JPEG**: crea un nuovo file nella cartella Download (l'originale non viene toccato).
+5. **Zone**: schiarisce o scurisce solo una parte della foto, con passaggio graduale.
+   *+ Sfumatura*: l'effetto è pieno dal punto pieno e svanisce fino al punto vuoto (come un filtro digradante).
+   *+ Zona circolare*: un'ellisse con bordo morbido, che si sposta e si allarga trascinando i punti;
+   *"Agisci fuori dal cerchio"* la inverte (vignettatura). *"Mostra la zona in rosso"* evidenzia dove agisce.
+6. **Ritaglio e prospettiva**: *Correggi prospettiva* → si trascinano i 4 punti sugli angoli dell'opera
+   (con lente d'ingrandimento) e l'opera torna rettangolare. Se si indicano le misure reali (es. 21 × 35,
+   lette in automatico dal nome del file se presenti) le proporzioni sono esatte.
+   Poi proporzioni fisse o libere, angolo, rotazione di 90°, rifletti.
+7. **Salva JPEG**: crea un nuovo file nella cartella Download (l'originale non viene toccato).
+   Il file viene calcolato direttamente dal RAW a piena risoluzione; se il browser non riesce a creare
+   il JPEG (succede con foto molto grandi su Safari/iPad) entra in gioco un codificatore interno.
 
 **Zoom**: doppio clic sulla foto (o tasto `Z`) per vedere i dettagli al 100% dal file originale; si trascina per spostarsi.
 
@@ -37,6 +46,7 @@ Le modifiche di ogni foto vengono ricordate dal browser: riaprendo lo stesso fil
 - Il profilo *Fotocamera* è una curva tonale ricavata confrontando la decodifica RAW con i JPEG
   della Sony α7 II sugli stessi scatti (saturazione al 97% di quella della fotocamera, prima 63%).
 - Elaborazione in RGB lineare a 16 bit; anteprima a 2048 px, salvataggio a piena risoluzione.
+- Codificatore JPEG di riserva: [jpeg-js](https://github.com/jpeg-js/jpeg-js) (BSD-3, `vendor/jpeg-encoder.js`).
 - Nessuna dipendenza da installare, nessun passaggio di build: sono file statici.
 
 ## Provarla in locale
