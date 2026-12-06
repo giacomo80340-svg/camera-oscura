@@ -1385,6 +1385,36 @@ async function exportJPEG(maxEdge, quality) {
     busy(null);
   }
 }
+// Decodifica il JPEG prodotto e confronta una miniatura 32×32 con i pixel attesi.
+async function jpegLooksRight(blob, rgba, w, h) {
+  const N = 32, exp = new Float32Array(N * N * 3);
+  for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) {
+    const x0 = Math.floor(i * w / N), x1 = Math.max(x0 + 1, Math.floor((i + 1) * w / N));
+    const y0 = Math.floor(j * h / N), y1 = Math.max(y0 + 1, Math.floor((j + 1) * h / N));
+    const sx = Math.max(1, (x1 - x0) >> 3), sy = Math.max(1, (y1 - y0) >> 3);
+    let r = 0, g = 0, b = 0, n = 0;
+    for (let y = y0; y < y1; y += sy) for (let x = x0; x < x1; x += sx) {
+      const o = (y * w + x) * 4; r += rgba[o]; g += rgba[o + 1]; b += rgba[o + 2]; n++;
+    }
+    const o = (j * N + i) * 3; exp[o] = r / n; exp[o + 1] = g / n; exp[o + 2] = b / n;
+  }
+  let bmp;
+  try { bmp = await createImageBitmap(blob); } catch { return false; }
+  const c = document.createElement('canvas'); c.width = c.height = N;
+  const x = c.getContext('2d', { willReadFrequently: true });
+  x.imageSmoothingQuality = 'high';
+  x.drawImage(bmp, 0, 0, N, N);
+  bmp.close && bmp.close();
+  const got = x.getImageData(0, 0, N, N).data;
+  let diff = 0, sumExp = 0, sumGot = 0;
+  for (let p = 0, o = 0; p < N * N * 4; p += 4, o += 3) {
+    for (let k = 0; k < 3; k++) { diff += Math.abs(got[p + k] - exp[o + k]); sumExp += exp[o + k]; sumGot += got[p + k]; }
+  }
+  const n = N * N * 3, meanDiff = diff / n;
+  const ok = meanDiff < 20 && Math.abs(sumGot - sumExp) / n < 12;
+  console.info('Verifica JPEG: differenza media', meanDiff.toFixed(1), '· luminosità attesa', (sumExp / n).toFixed(1), 'ottenuta', (sumGot / n).toFixed(1), ok ? '→ ok' : '→ uso il codificatore interno');
+  return ok;
+}
 // Codifica JPEG: prima con il browser; se il canvas non regge (immagine troppo grande per Safari/iPad)
 // o il risultato non torna, con un codificatore JavaScript indipendente.
 async function encodeJPEG(rgba, w, h, quality) {
@@ -1400,9 +1430,14 @@ async function encodeJPEG(rgba, w, h, quality) {
       const d = x.getImageData(px, py, 1, 1).data, o = (py * w + px) * 4;
       if (Math.abs(d[0] - rgba[o]) > 2 || Math.abs(d[1] - rgba[o + 1]) > 2 || Math.abs(d[2] - rgba[o + 2]) > 2) throw new Error('verifica canvas fallita');
     }
+    if (localStorage.getItem('co:jpegInterno')) throw new Error('codificatore interno richiesto');
     const blob = await new Promise((r) => c.toBlob(r, 'image/jpeg', quality));
-    if (blob && blob.size > 500) return blob;
-    throw new Error('toBlob vuoto');
+    c.width = c.height = 0;
+    if (!blob || blob.size < 500) throw new Error('toBlob vuoto');
+    // Seconda verifica sul file finito: su alcuni sistemi (es. Firefox su Linux con accelerazione grafica)
+    // il canvas oltre una certa dimensione produce un JPEG nero pur restituendo i pixel giusti.
+    if (await jpegLooksRight(blob, rgba, w, h)) return blob;
+    throw new Error('il JPEG del browser non corrisponde all\u2019immagine');
   } catch (err) {
     console.warn('Codifica JPEG del browser non riuscita, uso quella interna:', err);
   } finally {
